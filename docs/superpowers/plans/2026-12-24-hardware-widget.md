@@ -117,3 +117,18 @@ assert_eq!((parse("2600 40"), parse(""), parse("abc 1")), (Some((2600, 40)), Non
 - [x] Taskbar khởi động lại (`TaskbarCreated`) lúc ô đang nằm trong khay: thêm lại biểu tượng, nếu không sẽ không còn cách mở ô.
 - [x] Mở lại file .exe khi chương trình còn chạy: gọi ô đang có ra, không sinh ô thứ hai.
 - [x] Kiểm trên cửa sổ thật: × không thoát chương trình, 0 chu kỳ CPU khi ẩn, mở lại đúng chỗ, menu mở lại nhiều lần không tự tắt, cất ra vào 20 lần không tăng bộ nhớ, thoát không để lại biểu tượng.
+
+### Task 8: Đóng gói
+
+**Files:** Create `.cargo/config.toml`, Modify `.gitignore` (`/dist`)
+
+- [x] Gộp Visual C++ runtime vào file .exe, vì Windows không có sẵn `VCRUNTIME140.dll`. Thư viện C thì Windows có sẵn nên để ngoài cho nhẹ.
+- [x] Build rồi nén. `--remap-path-prefix` bỏ tên tài khoản Windows khỏi các đường dẫn nằm trong file .exe:
+
+```powershell
+cargo build --release --locked --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$env:USERPROFILE\.cargo=cargo']"
+New-Item -ItemType Directory -Force dist | Out-Null
+Compress-Archive target\release\hardware-monitor.exe dist\hardware-monitor-0.1.0.zip -Force
+```
+
+- [x] Kiểm trên bản giải nén từ zip, trong thư mục trống: chỉ cần DLL có sẵn trong Windows, không chứa tên tài khoản, mở đúng góc màn phụ và lưu được vị trí.

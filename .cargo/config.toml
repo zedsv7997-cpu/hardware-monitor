@@ -1,0 +1,7 @@
+# Windows does not come with the Visual C++ runtime, so that goes into the .exe.
+# It does come with the C library, so that stays outside.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-args=/NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib",
+]

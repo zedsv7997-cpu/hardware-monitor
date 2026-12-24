@@ -38,7 +38,7 @@ Liếc sang màn phụ là biết CPU, RTX 5060, iGPU và RAM đang dùng bao nh
 
 ## Ràng buộc
 
-- Một file .exe viết bằng Rust, không cần quyền admin, không cài thêm driver.
+- Một file .exe viết bằng Rust, không cần quyền admin, không cài thêm driver hay Visual C++. Đóng gói thành file zip chỉ chứa file đó.
 - Cực nhẹ và số đúng là hai tiêu chí cao nhất: dưới 5 MB RAM, dưới 0,05% CPU, không chiếm VRAM.
 - Chỉ viết cho máy này: chip AMD có iGPU và card NVIDIA. Máy luôn cắm sạc nên không xử lý chuyện tiết kiệm pin.
 
