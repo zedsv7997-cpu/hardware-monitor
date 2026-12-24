@@ -132,3 +132,12 @@ Compress-Archive target\release\hardware-monitor.exe dist\hardware-monitor-0.1.0
 ```
 
 - [x] Kiểm trên bản giải nén từ zip, trong thư mục trống: chỉ cần DLL có sẵn trong Windows, không chứa tên tài khoản, mở đúng góc màn phụ và lưu được vị trí.
+
+### Task 9: Logo
+
+**Files:** Create `logo/logo.svg`, `logo/logo.ico`, `logo/logo.rc`, `logo/logo.res`, `build.rs`; Modify `src/draw.rs`, `src/main.rs`
+
+- [x] Test `the_exe_holds_the_logo_in_every_size`: nạp logo từ chính file .exe ở từng cỡ, kiểm góc trong suốt và con chip ở giữa.
+- [x] `build.rs` đưa `logo.res` cho trình liên kết. Đổi hình thì thay `logo.ico` rồi chạy `rc -fo logo.res logo.rc` trong thư mục `logo` (`rc.exe` có trong Windows SDK).
+- [x] Taskbar và khay dùng logo này. Bỏ hàm vẽ icon lúc chạy.
+- [x] Đóng gói lại như Task 8.

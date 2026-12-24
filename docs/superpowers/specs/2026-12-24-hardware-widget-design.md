@@ -14,6 +14,7 @@ Liếc sang màn phụ là biết CPU, RTX 5060, iGPU và RAM đang dùng bao nh
 - Nhiệt độ, watt và % làm tròn đến số nguyên. VRAM và RAM hiện một số lẻ, ví dụ `6.9/8 GB`.
 - Rộng 556, cao 212 px ở tỉ lệ 100%, tự phóng theo tỉ lệ của màn hình. Chữ Bahnschrift, có sẵn trong Windows.
 - Phần nằm ngoài hình đồng hồ trong suốt và bấm chuột xuyên qua được.
+- [Logo](../../../logo/logo.svg): con chip giữa mặt đồng hồ, dùng cho file .exe, taskbar và khay. Mỗi cỡ (16, 24, 32, 48, 64, 256) vẽ riêng cho khớp điểm ảnh.
 
 ## Cách hoạt động
 
@@ -50,6 +51,7 @@ Nhiệt độ và watt của RAM, lớp phủ trong game, đồ thị lịch s�
 
 - **Kiểu:** thanh ghim mép trên không che cửa sổ nhưng mất 56 px chiều cao và không dời được. Ô nổi dời được, đổi lại che một góc cửa sổ. *Người dùng chọn ô nổi.*
 - **Giao diện:** đồng hồ xe, ảnh nhiệt, kính mờ. *Người dùng chọn đồng hồ xe.*
+- **Logo:** chip giữa mặt đồng hồ, đồng hồ kim, chữ H ghép bằng vạch sáng. *Người dùng chọn chip giữa mặt đồng hồ.*
 - **Thu nhỏ:** co thành ô bé vẫn hiện số, hoặc ẩn xuống taskbar. *Người dùng chọn ẩn xuống taskbar.*
 - **Nút ×:** cất vào khay cạnh đồng hồ như Zalo, Discord, hoặc ẩn xuống taskbar giống nút gạch ngang. *Người dùng chọn khay, vì × không được tắt hẳn chương trình.*
 - **Cách vẽ:** tự tính từng điểm ảnh bằng CPU, chữ nhờ GDI của Windows: cả chương trình dùng chưa tới 1 MB RAM. Direct2D cho hình y hệt nhưng tốn thêm khoảng 5 MB và hơn chục luồng. egui và Tauri còn nặng hơn. *Tôi chọn cách đầu vì người dùng cần cực nhẹ.*

@@ -33,6 +33,8 @@ struct App {
 
 const CLASS: PCWSTR = w!("HardwareMonitor");
 const NAME: PCWSTR = w!("Theo dõi phần cứng");
+/// The logo, which build.rs puts into the .exe under this number
+const LOGO: PCWSTR = PCWSTR(1 as _);
 
 /// How the window behaves: transparent, above the others, not in the taskbar, and never taking the keyboard
 const WIDGET: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
@@ -59,7 +61,7 @@ fn main() -> Result<()> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(on_message),
             hInstance: instance,
-            hIcon: draw::icon()?,
+            hIcon: LoadIconW(Some(instance), LOGO)?,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: CLASS,
             ..Default::default()
@@ -183,7 +185,7 @@ fn tray(window: HWND, action: NOTIFY_ICON_MESSAGE) {
         hWnd: window,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: TRAY,
-        hIcon: HICON(unsafe { GetClassLongPtrW(window, GCLP_HICON) } as _),
+        hIcon: HICON(unsafe { GetClassLongPtrW(window, GCLP_HICONSM) } as _),
         ..Default::default()
     };
     let name = unsafe { NAME.as_wide() };

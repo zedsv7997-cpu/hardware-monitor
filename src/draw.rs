@@ -4,7 +4,7 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, SIZE},
         Graphics::Gdi::*,
-        UI::WindowsAndMessaging::{CreateIcon, HICON, HTCAPTION, HTCLOSE, HTMINBUTTON, HTNOWHERE},
+        UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMINBUTTON, HTNOWHERE},
     },
     core::{PCWSTR, Result, w},
 };
@@ -44,19 +44,6 @@ const TEMP: Font = (52.0, w!("Bahnschrift SemiBold"));
 pub fn hit(x: f32, y: f32) -> u32 {
     let here = |&(_, [left, top, right, bottom]): &(u32, [f32; 4])| (left..right).contains(&x) && (top..bottom).contains(&y);
     BUTTONS.into_iter().find(here).map_or(HTCAPTION, |(button, _)| button)
-}
-
-/// The icon in the taskbar: a small dial
-pub fn icon() -> Result<HICON> {
-    let mut pixels = [PANEL; 64 * 64];
-    let mut canvas = Canvas { dc: HDC::default(), bits: pixels.as_mut_ptr(), size: SIZE { cx: 64, cy: 64 }, scale: 2.0 };
-    let area = [0.0, 0.0, 32.0, 32.0];
-    // a ring that is open at the bottom
-    let ring = |x: f32, y: f32| ((length(x - 16.0, y - 16.0) - 10.5).abs() - 2.0).max((y - 16.0 - (x - 16.0).abs()) * FRAC_1_SQRT_2);
-    canvas.fill(area, |_| UNLIT, ring);
-    canvas.fill(area, |_| heat(72.0), |x, y| ring(x, y).max(x - 18.0));
-    canvas.cut_out(|x, y| length(x - 16.0, y - 16.0) - 15.5);
-    unsafe { CreateIcon(None, 64, 64, 1, 32, [0; 64 * 64 / 8].as_ptr(), pixels.as_ptr().cast()) }
 }
 
 /// Draws the widget into a bitmap with transparency and passes it to `show`. `mouse` is what the mouse is on, see `hit`.
@@ -305,7 +292,10 @@ fn gigabytes(memory: Memory) -> String {
 mod tests {
     use super::*;
     use crate::sensors::Part;
-    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
+    use windows::Win32::{
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW},
+    };
 
     fn rgb(dc: HDC, x: i32, y: i32) -> u32 {
         unsafe { GetPixel(dc, x, y) }.0.swap_bytes() >> 8
@@ -396,11 +386,14 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_is_a_dial_on_a_transparent_background() {
+    fn the_exe_holds_the_logo_in_every_size() {
         let show = |dc, _| {
-            unsafe { DrawIconEx(dc, 0, 0, icon().unwrap(), 64, 64, 0, None, DI_NORMAL) }.unwrap();
-            // over the transparent corner of the widget, which stays black
-            assert_eq!([rgb(dc, 1, 1), rgb(dc, 32, 32), rgb(dc, 11, 32), rgb(dc, 53, 32)], [0, PANEL, heat(72.0), UNLIT]);
+            for size in [16, 24, 32, 48, 64, 256] {
+                let logo = unsafe { LoadImageW(Some(GetModuleHandleW(None)?.into()), crate::LOGO, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) }?;
+                unsafe { DrawIconEx(dc, 0, 0, HICON(logo.0), size, size, 0, None, DI_NORMAL) }?;
+                // outside the dial, over the corner of the widget that stays black; the middle of the chip; the chip
+                assert_eq!([rgb(dc, 0, 0), rgb(dc, size / 2, size / 2), rgb(dc, size * 13 / 32, size / 2)], [0, PANEL, INK], "{size}");
+            }
             Ok(())
         };
         paint(192, &Reading::default(), HTNOWHERE, show).unwrap();
