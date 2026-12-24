@@ -1,0 +1,464 @@
+use std::{
+    ffi::{OsString, c_void},
+    fs::File,
+    mem::{replace, size_of, size_of_val, transmute_copy},
+    os::windows::{ffi::OsStringExt, io::AsRawHandle},
+    ptr::null_mut,
+};
+
+use windows::{
+    Win32::{
+        Devices::DeviceAndDriverInstallation::{
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
+        },
+        Foundation::{FILETIME, FreeLibrary, HANDLE, HMODULE},
+        System::{
+            IO::DeviceIoControl,
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Power::{GUID_DEVICE_ENERGY_METER, IOCTL_EMI_GET_MEASUREMENT, IOCTL_EMI_GET_METADATA},
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            Threading::{GetCurrentProcess, GetSystemTimes, SetProcessWorkingSetSize},
+        },
+    },
+    core::{PCSTR, PCWSTR, s, w},
+};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Part {
+    pub usage: Option<f32>,
+    pub temp: Option<f32>,
+    pub watts: Option<f32>,
+}
+
+/// GiB
+#[derive(Debug, Clone, Copy)]
+pub struct Memory {
+    pub used: f32,
+    pub total: f32,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Reading {
+    pub cpu: Part,
+    pub gpu: Part,
+    pub igpu: Part,
+    pub vram: Option<Memory>,
+    pub ram: Option<Memory>,
+}
+
+#[derive(Default)]
+pub struct Sensors {
+    cpu_times: (u64, u64),
+    nvidia: Option<Nvidia>,
+    amd: Option<Amd>,
+    energy: Option<Energy>,
+}
+
+impl Sensors {
+    /// CPU usage and the CPU and iGPU watts are averages since the previous call, so the first one only starts them.
+    pub fn read(&mut self) -> Reading {
+        let now = cpu_times();
+        let cpu_usage = busy_percent(replace(&mut self.cpu_times, now), now);
+
+        let amd = read_or_reopen(&mut self.amd, Amd::open, Amd::read);
+        let igpu_usage = amd.and_then(|a| a.igpu_usage);
+        let power = self.energy.as_mut().and_then(Energy::read);
+        if power.is_none() {
+            self.energy = Energy::open(); // tells the power from its second sample on
+        }
+        let watts = power.map(|(chip, cores)| split_watts(chip, cores, igpu_usage.unwrap_or(0.0)));
+        let nvidia = read_or_reopen(&mut self.nvidia, Nvidia::open, Nvidia::read);
+
+        Reading {
+            cpu: Part {
+                usage: Some(cpu_usage),
+                temp: amd.and_then(|a| a.cpu_temp),
+                watts: watts.map(|w| w.0),
+            },
+            gpu: nvidia.map(|n| n.0).unwrap_or_default(),
+            igpu: Part {
+                usage: igpu_usage,
+                temp: amd.and_then(|a| a.igpu_temp),
+                watts: igpu_usage.and(watts).map(|w| w.1),
+            },
+            vram: nvidia.and_then(|n| n.1),
+            ram: ram(),
+        }
+    }
+}
+
+/// Opens the source when needed and drops it when a read fails, so it comes back after a driver update.
+fn read_or_reopen<S, R>(source: &mut Option<S>, open: fn() -> Option<S>, read: fn(&S) -> Option<R>) -> Option<R> {
+    if source.is_none() {
+        *source = open();
+    }
+    let reading = source.as_ref().and_then(read);
+    if reading.is_none() {
+        *source = None;
+    }
+    reading
+}
+
+fn gib(bytes: u64) -> f32 {
+    bytes as f32 / (1u64 << 30) as f32
+}
+
+/// (idle, total) since boot, summed over all cores
+fn cpu_times() -> (u64, u64) {
+    let (mut idle, mut kernel, mut user) = Default::default();
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.expect("GetSystemTimes");
+    let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    (ticks(idle), ticks(kernel) + ticks(user)) // kernel time includes idle time
+}
+
+fn busy_percent(before: (u64, u64), after: (u64, u64)) -> f32 {
+    let (idle, total) = (after.0 - before.0, after.1 - before.1);
+    100.0 * total.saturating_sub(idle) as f32 / total.max(1) as f32
+}
+
+fn ram() -> Option<Memory> {
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some(Memory { used: gib(status.ullTotalPhys - status.ullAvailPhys), total: gib(status.ullTotalPhys) })
+}
+
+/// (CPU, iGPU) watts. The chip has no meter for its iGPU, only for itself and for each core. What the cores leave
+/// also feeds the rest of the chip, so the iGPU gets the part it is busy for. That is within 3 W of the real value.
+fn split_watts(chip: f32, cores: f32, igpu_usage: f32) -> (f32, f32) {
+    let igpu = (chip - cores).max(0.0) * igpu_usage / 100.0;
+    (chip - igpu, igpu)
+}
+
+/// Average power between two samples of (energy in pWh, time in 100 ns)
+fn watts(before: (u64, u64), after: (u64, u64)) -> f32 {
+    ((after.0 - before.0) as f64 / (after.1 - before.1).max(1) as f64 * 0.036) as f32
+}
+
+/// Windows' energy meters: a device for each CPU core, one of which also meters the whole chip
+struct Energy {
+    devices: Vec<File>,
+    channels: Vec<String>,
+    last: Vec<(u64, u64)>, // a sample for each channel, see `watts`
+}
+
+impl Energy {
+    fn open() -> Option<Self> {
+        let (mut devices, mut channels) = (Vec::new(), Vec::new());
+        for path in energy_meters() {
+            let device = File::open(path).ok()?;
+            let names = channel_names(&device).unwrap_or_default(); // AMD's meter for the socket refuses, and is not needed
+            if names.iter().any(|name| name.ends_with("_CORE")) {
+                devices.push(device);
+                channels.extend(names);
+            }
+        }
+        let last = sample(&devices)?;
+        Some(Self { devices, channels, last })
+    }
+
+    /// (whole chip, sum of the CPU cores) in watts since the previous call
+    fn read(&mut self) -> Option<(f32, f32)> {
+        let last = replace(&mut self.last, sample(&self.devices)?);
+        let (mut chip, mut cores) = (None, 0.0);
+        for (name, (&before, &after)) in self.channels.iter().zip(last.iter().zip(&self.last)) {
+            if name.ends_with("_PKG") {
+                chip = Some(watts(before, after));
+            } else if name.ends_with("_CORE") {
+                cores += watts(before, after);
+            }
+        }
+        Some((chip?, cores))
+    }
+}
+
+fn energy_meters() -> Vec<OsString> {
+    let mut length = 0;
+    let mut paths;
+    unsafe {
+        CM_Get_Device_Interface_List_SizeW(&mut length, &GUID_DEVICE_ENERGY_METER, None, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        paths = vec![0; length as usize];
+        CM_Get_Device_Interface_ListW(&GUID_DEVICE_ENERGY_METER, None, &mut paths, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+    }
+    paths.split(|&c| c == 0).filter(|path| !path.is_empty()).map(OsString::from_wide).collect()
+}
+
+/// Reads the names out of an EMI_METADATA_V2: after 34 words of header, each channel has its unit (2 words), the
+/// length of its name in bytes, and the name.
+fn channel_names(device: &File) -> Option<Vec<String>> {
+    let mut words = [0u16; 512];
+    control(device, IOCTL_EMI_GET_METADATA, &mut words)?;
+    let mut at = 34;
+    let names = (0..words[33]).map(|_| {
+        let name = &words[at + 3..][..words[at + 2] as usize / 2];
+        at += 3 + name.len();
+        String::from_utf16_lossy(name).trim_end_matches('\0').to_owned()
+    });
+    Some(names.collect())
+}
+
+fn sample(devices: &[File]) -> Option<Vec<(u64, u64)>> {
+    let mut all = Vec::new();
+    for device in devices {
+        let mut channels = [[0u64; 2]; 16];
+        let bytes = control(device, IOCTL_EMI_GET_MEASUREMENT, &mut channels)?;
+        all.extend(channels[..bytes / 16].iter().map(|&[energy, time]| (energy, time)));
+    }
+    Some(all)
+}
+
+/// Asks a device for data and returns how many bytes it wrote.
+fn control<T>(device: &File, code: u32, output: &mut [T]) -> Option<usize> {
+    let (handle, size) = (HANDLE(device.as_raw_handle()), size_of_val(output) as u32);
+    let mut written = 0;
+    unsafe { DeviceIoControl(handle, code, None, 0, Some(output.as_mut_ptr().cast()), size, Some(&mut written), None) }.ok()?;
+    Some(written as usize)
+}
+
+/// A driver's library. Dropping it unloads it: after a driver update the next `load` has to find the new one.
+struct Library(HMODULE);
+
+impl Library {
+    fn load(name: PCWSTR) -> Option<Self> {
+        unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(Self)
+    }
+
+    /// `F` must be the type of that function.
+    unsafe fn find<F>(&self, name: PCSTR) -> Option<F> {
+        unsafe { GetProcAddress(self.0, name).map(|function| transmute_copy(&function)) }
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
+/// NVIDIA's management library (NVML), which `nvidia-smi` reads from as well
+struct Nvidia {
+    library: Library,
+    gpu: *mut c_void,
+    usage: unsafe extern "system" fn(*mut c_void, *mut [u32; 2]) -> i32, // of the GPU and of its memory bus
+    temp: unsafe extern "system" fn(*mut c_void, i32, *mut u32) -> i32,
+    power: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32, // in mW
+    memory: unsafe extern "system" fn(*mut c_void, *mut NvmlMemory) -> i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NvmlMemory {
+    version: u32,
+    total: u64,
+    reserved: u64,
+    free: u64,
+    used: u64,
+}
+
+impl Nvidia {
+    fn open() -> Option<Self> {
+        unsafe {
+            let library = Library::load(w!("nvml.dll"))?;
+            let init: unsafe extern "system" fn() -> i32 = library.find(s!("nvmlInit_v2"))?;
+            let get_gpu: unsafe extern "system" fn(u32, *mut *mut c_void) -> i32 = library.find(s!("nvmlDeviceGetHandleByIndex_v2"))?;
+            let mut nvidia = Self {
+                gpu: null_mut(),
+                usage: library.find(s!("nvmlDeviceGetUtilizationRates"))?,
+                temp: library.find(s!("nvmlDeviceGetTemperature"))?,
+                power: library.find(s!("nvmlDeviceGetPowerUsage"))?,
+                memory: library.find(s!("nvmlDeviceGetMemoryInfo_v2"))?,
+                library,
+            };
+            let ready = init() == 0 && get_gpu(0, &mut nvidia.gpu) == 0;
+            // Starting NVML fills 20 MB that it never looks at again. This hands them back to Windows.
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+            ready.then_some(nvidia)
+        }
+    }
+
+    fn read(&self) -> Option<(Part, Option<Memory>)> {
+        let (mut usage, mut temp, mut milliwatts) = ([0; 2], 0, 0);
+        let mut memory = NvmlMemory { version: size_of::<NvmlMemory>() as u32 | 2 << 24, ..Default::default() };
+        unsafe {
+            // 0 is the sensor on the chip
+            if (self.temp)(self.gpu, 0, &mut temp) != 0 {
+                return None;
+            }
+            let part = Part {
+                usage: ((self.usage)(self.gpu, &mut usage) == 0).then(|| usage[0] as f32),
+                temp: Some(temp as f32),
+                watts: ((self.power)(self.gpu, &mut milliwatts) == 0).then(|| milliwatts as f32 / 1000.0),
+            };
+            let known = (self.memory)(self.gpu, &mut memory) == 0;
+            Some((part, known.then(|| Memory { used: gib(memory.used), total: gib(memory.total) })))
+        }
+    }
+}
+
+impl Drop for Nvidia {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(shutdown) = self.library.find::<unsafe extern "system" fn() -> i32>(s!("nvmlShutdown")) {
+                shutdown();
+            }
+        }
+    }
+}
+
+/// AMD's display driver library (ADL), which also knows the CPU temperature because both share one chip
+struct Amd {
+    library: Library,
+    context: *mut c_void,
+    adapter: i32,
+    query: AdlQuery,
+}
+
+#[derive(Clone, Copy)]
+struct AmdReading {
+    igpu_usage: Option<f32>,
+    igpu_temp: Option<f32>,
+    cpu_temp: Option<f32>,
+}
+
+type AdlMalloc = extern "system" fn(i32) -> *mut c_void;
+type AdlCreate = unsafe extern "system" fn(AdlMalloc, i32, *mut *mut c_void) -> i32;
+type AdlDestroy = unsafe extern "system" fn(*mut c_void) -> i32;
+type AdlCount = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+type AdlQuery = unsafe extern "system" fn(*mut c_void, i32, *mut AdlLog) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdlSensor {
+    supported: i32,
+    value: i32,
+}
+
+#[repr(C)]
+struct AdlLog {
+    size: i32,
+    sensors: [AdlSensor; 256],
+}
+
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+}
+
+extern "system" fn adl_malloc(size: i32) -> *mut c_void {
+    unsafe { malloc(size as usize) }
+}
+
+impl Amd {
+    fn open() -> Option<Self> {
+        unsafe {
+            let library = Library::load(w!("atiadlxx.dll"))?;
+            let create: AdlCreate = library.find(s!("ADL2_Main_Control_Create"))?;
+            let count: AdlCount = library.find(s!("ADL2_Adapter_NumberOfAdapters_Get"))?;
+            let query: AdlQuery = library.find(s!("ADL2_New_QueryPMLogData_Get"))?;
+
+            let mut amd = Self { library, context: null_mut(), adapter: 0, query };
+            let mut adapters = 0;
+            if create(adl_malloc, 1, &mut amd.context) != 0 || count(amd.context, &mut adapters) != 0 {
+                return None;
+            }
+            // Only the AMD adapter answers; the list also holds the NVIDIA card.
+            amd.adapter = (0..adapters).find(|&i| amd.log(i).is_some())?;
+            Some(amd)
+        }
+    }
+
+    fn log(&self, adapter: i32) -> Option<AdlLog> {
+        let mut log = AdlLog { size: size_of::<AdlLog>() as i32, sensors: [AdlSensor { supported: 0, value: 0 }; 256] };
+        (unsafe { (self.query)(self.context, adapter, &mut log) } == 0).then_some(log)
+    }
+
+    fn read(&self) -> Option<AmdReading> {
+        let log = self.log(self.adapter)?;
+        let sensor = |i: usize| (log.sensors[i].supported != 0).then_some(log.sensors[i].value as f32);
+        Some(AmdReading {
+            igpu_usage: sensor(19), // ADL_PMLOG_INFO_ACTIVITY_GFX
+            igpu_temp: sensor(28),  // ADL_PMLOG_TEMPERATURE_GFX
+            cpu_temp: sensor(32),   // ADL_PMLOG_TEMPERATURE_CPU
+        })
+    }
+}
+
+impl Drop for Amd {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(destroy) = self.library.find::<AdlDestroy>(s!("ADL2_Main_Control_Destroy")) {
+                destroy(self.context);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{thread::sleep, time::Duration};
+
+    #[test]
+    fn cpu_usage_is_the_busy_share_between_two_samples() {
+        assert_eq!(busy_percent((100, 1000), (150, 1200)), 75.0);
+    }
+
+    #[test]
+    fn cpu_usage_is_zero_when_no_time_has_passed() {
+        assert_eq!(busy_percent((100, 1000), (100, 1000)), 0.0);
+    }
+
+    #[test]
+    fn one_joule_per_second_is_one_watt() {
+        let second = 10_000_000; // in 100 ns
+        let joule = 277_777_778; // in pWh
+        assert_eq!(watts((5, 7), (5 + joule, 7 + second)), 1.0);
+    }
+
+    #[test]
+    fn an_idle_igpu_leaves_the_whole_chip_to_the_cpu() {
+        assert_eq!(split_watts(16.0, 10.0, 0.0), (16.0, 0.0));
+    }
+
+    #[test]
+    fn a_busy_igpu_gets_its_share_of_what_the_cores_leave() {
+        assert_eq!(split_watts(50.0, 10.0, 100.0), (10.0, 40.0));
+        assert_eq!(split_watts(30.0, 10.0, 50.0), (20.0, 10.0));
+    }
+
+    #[test]
+    fn igpu_watts_never_go_negative() {
+        assert_eq!(split_watts(32.7, 33.4, 50.0), (32.7, 0.0));
+    }
+
+    #[test]
+    fn a_failed_source_is_reopened_on_the_next_read() {
+        let mut source = Some(-1); // reads from it fail
+        let mut read = || read_or_reopen(&mut source, || Some(7), |s| (*s > 0).then_some(*s));
+        assert_eq!(read(), None);
+        assert_eq!(read(), Some(7));
+    }
+
+    #[test]
+    fn live_reading_is_complete_and_plausible() {
+        let mut sensors = Sensors::default();
+        sensors.read();
+        sleep(Duration::from_millis(1100));
+        let r = sensors.read();
+        println!("{r:#?}");
+        for part in [r.cpu, r.gpu, r.igpu] {
+            assert!((0.0..=100.0).contains(&part.usage.unwrap()));
+            assert!((20.0..=105.0).contains(&part.temp.unwrap()));
+            assert!((0.0..=200.0).contains(&part.watts.unwrap()));
+        }
+        for memory in [r.vram.unwrap(), r.ram.unwrap()] {
+            assert!(memory.used > 0.0 && memory.used < memory.total);
+        }
+    }
+
+    #[test]
+    fn an_opened_meter_shows_nothing_until_its_second_sample() {
+        let mut sensors = Sensors::default();
+        assert_eq!(sensors.read().cpu.watts, None);
+        sleep(Duration::from_millis(100));
+        assert!(sensors.read().cpu.watts.is_some());
+    }
+}

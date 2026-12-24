@@ -1,0 +1,62 @@
+# Ô theo dõi phần cứng trên màn phụ
+
+## Mục đích
+
+Liếc sang màn phụ là biết CPU, RTX 5060, iGPU và RAM đang dùng bao nhiêu, nóng bao nhiêu, ăn bao nhiêu watt, cả khi chơi game lẫn khi làm việc.
+
+## Giao diện
+
+![Bên trái: lúc làm việc. Bên phải: lúc chơi game.](2026-12-24-hardware-widget.png)
+
+- Hai mặt đồng hồ: CPU bên trái, RTX 5060 bên phải. Ở giữa là VRAM, RAM và iGPU.
+- Vạch sáng quanh mặt là mức dùng, mỗi vạch 2%. Màu vạch là nhiệt độ: trắng (45 °C trở xuống), vàng nhạt (60), cam (72 đến 82), đỏ (92 trở lên), chuyển dần giữa các mốc.
+- Số to ở giữa mặt là nhiệt độ, dưới nó là watt, dưới cùng là % mức dùng.
+- Nhiệt độ, watt và % làm tròn đến số nguyên. VRAM và RAM hiện một số lẻ, ví dụ `6.9/8 GB`.
+- Rộng 556, cao 212 px ở tỉ lệ 100%, tự phóng theo tỉ lệ của màn hình. Chữ Bahnschrift, có sẵn trong Windows.
+- Phần nằm ngoài hình đồng hồ trong suốt và bấm chuột xuyên qua được.
+
+## Cách hoạt động
+
+- Luôn nằm trên các cửa sổ khác. Chỉ hiện trên taskbar và Alt+Tab lúc đang thu nhỏ, không cướp bàn phím lúc đang chơi game.
+- Kéo bằng chuột trái để dời chỗ. Vị trí được ghi vào một file cạnh file .exe để lần sau mở lại đúng chỗ. Chuột phải có mục "Thoát".
+- Rê chuột vào ô thì hai nút hiện ra ở giữa, phía trên: thu nhỏ và tắt.
+- Thu nhỏ: ô ẩn hẳn, ngừng đọc số, chỉ để lại biểu tượng trên taskbar. Bấm biểu tượng thì ô về chỗ cũ với số mới, và bàn phím trả lại cho cửa sổ đang dùng.
+- Lần đầu mở, ô nằm ở góc dưới bên phải màn phụ. Khi màn phụ tắt hoặc rút ra, ô tạm sang màn chính, có lại màn phụ thì về chỗ cũ.
+- Cập nhật mỗi giây. Số nào không đọc được thì hiện "–" và thử lại ở giây sau (ví dụ lúc đang cập nhật driver).
+
+## Nguồn số liệu
+
+| | Mức dùng | Nhiệt độ | Watt |
+|---|---|---|---|
+| CPU | Windows | driver AMD (ADL) | đồng hồ điện của Windows (EMI): cả chip trừ phần iGPU |
+| RTX 5060, VRAM | driver NVIDIA (NVML) | NVML | NVML |
+| iGPU 780M | ADL | ADL | EMI: phần điện ngoài các nhân CPU, nhân với % iGPU đang chạy. Ghi `~` vì là ước lượng, lệch tối đa khoảng 3 W |
+| RAM | Windows | không | không |
+
+Đã đọc thử mọi nguồn trên máy này, không cần quyền admin. Khi iGPU nghỉ, watt CPU bằng số "CPU package" mà các phần mềm khác hay hiện.
+
+## Ràng buộc
+
+- Một file .exe viết bằng Rust, không cần quyền admin, không cài thêm driver.
+- Cực nhẹ và số đúng là hai tiêu chí cao nhất: dưới 5 MB RAM, dưới 0,05% CPU, không chiếm VRAM.
+- Chỉ viết cho máy này: chip AMD có iGPU và card NVIDIA. Máy luôn cắm sạc nên không xử lý chuyện tiết kiệm pin.
+
+## Không làm
+
+Nhiệt độ và watt của RAM, lớp phủ trong game, đồ thị lịch sử, cửa sổ cài đặt, tự chạy cùng Windows.
+
+## Các cách đã cân nhắc
+
+- **Kiểu:** thanh ghim mép trên không che cửa sổ nhưng mất 56 px chiều cao và không dời được. Ô nổi dời được, đổi lại che một góc cửa sổ. *Người dùng chọn ô nổi.*
+- **Giao diện:** đồng hồ xe, ảnh nhiệt, kính mờ. *Người dùng chọn đồng hồ xe.*
+- **Thu nhỏ:** co thành ô bé vẫn hiện số, hoặc ẩn xuống taskbar. *Người dùng chọn ẩn xuống taskbar.*
+- **Cách vẽ:** tự tính từng điểm ảnh bằng CPU, chữ nhờ GDI của Windows: cả chương trình dùng chưa tới 1 MB RAM. Direct2D cho hình y hệt nhưng tốn thêm khoảng 5 MB và hơn chục luồng. egui và Tauri còn nặng hơn. *Tôi chọn cách đầu vì người dùng cần cực nhẹ.*
+
+## Đạt khi
+
+- Nhiệt độ, watt và VRAM của RTX khớp `nvidia-smi` đọc cùng lúc.
+- Khi CPU chạy nặng ổn định, nhiệt độ lệch không quá 5 °C so với cảm biến nhiệt của Windows.
+- Watt CPU cộng watt iGPU bằng số cả chip của Windows. % CPU và RAM khớp số của Windows.
+- Ô nằm đúng màn phụ, giống hình ở trên, không lấy mất bàn phím của cửa sổ đang dùng.
+- Lúc thu nhỏ không dùng CPU. Mở lại thì đúng chỗ, đúng cỡ, số mới.
+- Đo thật sau một phút chạy: đạt các mức RAM, CPU, VRAM ở phần Ràng buộc.
