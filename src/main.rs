@@ -4,7 +4,7 @@ mod draw;
 mod place;
 mod sensors;
 
-use std::{cell::RefCell, mem::replace};
+use std::{cell::RefCell, mem::replace, sync::LazyLock};
 
 use windows::{
     Win32::{
@@ -14,10 +14,11 @@ use windows::{
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
+            Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW},
             WindowsAndMessaging::*,
         },
     },
-    core::{Result, w},
+    core::{PCWSTR, Result, w},
 };
 
 use sensors::{Reading, Sensors};
@@ -30,15 +31,28 @@ struct App {
     mouse: u32,
 }
 
+const CLASS: PCWSTR = w!("HardwareMonitor");
+const NAME: PCWSTR = w!("Theo dõi phần cứng");
+
 /// How the window behaves: transparent, above the others, not in the taskbar, and never taking the keyboard
 const WIDGET: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
 /// The same while it is minimized, with a button in the taskbar
 const MINIMIZED: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_APPWINDOW.0);
 
+/// What the icon next to the clock sends, with the mouse message as `lparam`
+const TRAY: u32 = WM_APP;
+/// What the taskbar sends when it has restarted and forgotten that icon
+static TASKBAR_CREATED: LazyLock<u32> = LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+
 thread_local!(static APP: RefCell<App> = RefCell::default());
 
 fn main() -> Result<()> {
     unsafe {
+        // Started again while the widget is hidden: bring that one back.
+        if let Ok(running) = FindWindowW(CLASS, None) {
+            return PostMessageW(Some(running), TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+        }
+
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
 
         let instance = GetModuleHandleW(None)?.into();
@@ -47,14 +61,14 @@ fn main() -> Result<()> {
             hInstance: instance,
             hIcon: draw::icon()?,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("HardwareMonitor"),
+            lpszClassName: CLASS,
             ..Default::default()
         };
         RegisterClassW(&class);
         let window = CreateWindowExW(
             WIDGET,
-            class.lpszClassName,
-            w!("Theo dõi phần cứng"),
+            CLASS,
+            NAME,
             WS_POPUP,
             0,
             0,
@@ -85,8 +99,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
                 SetTimer(Some(window), 1, 1000, None);
             }
             WM_NCHITTEST => {
-                let (x, y) = point(lparam);
-                let mut point = POINT { x, y };
+                let mut point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
                 let _ = ScreenToClient(window, &mut point);
                 let scale = GetDpiForWindow(window) as f32 / 96.0;
                 return LRESULT(draw::hit(point.x as f32 / scale, point.y as f32 / scale) as isize);
@@ -95,9 +108,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             WM_NCMOUSELEAVE => hover(window, HTNOWHERE),
             WM_NCLBUTTONDOWN if wparam.0 as u32 != HTCAPTION => {} // Windows would look for buttons of its own
             WM_NCLBUTTONUP if wparam.0 as u32 == HTMINBUTTON => minimize(window),
-            WM_NCLBUTTONUP if wparam.0 as u32 == HTCLOSE => {
-                let _ = DestroyWindow(window);
-            }
+            WM_NCLBUTTONUP if wparam.0 as u32 == HTCLOSE => tuck_away(window),
             // back from the taskbar
             WM_SIZE if wparam.0 as u32 == SIZE_RESTORED && GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW.0 != 0 => start(window),
             WM_EXITSIZEMOVE => {
@@ -106,41 +117,55 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
                     place::save(rect.left, rect.top);
                 }
             }
-            WM_NCRBUTTONUP => {
-                let (x, y) = point(lparam);
-                if menu(window, x, y) {
-                    let _ = DestroyWindow(window);
-                }
-            }
+            WM_NCRBUTTONUP => menu(window),
+            TRAY if lparam.0 as u32 == WM_LBUTTONUP => start(window),
+            TRAY if lparam.0 as u32 == WM_RBUTTONUP => menu(window),
             WM_DISPLAYCHANGE if !IsIconic(window).as_bool() => move_to(window, place::current()),
             WM_DPICHANGED => {
                 let rect = *(lparam.0 as *const RECT);
                 move_to(window, (rect.left, rect.top));
                 redraw(window);
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                tray(window, NIM_DELETE);
+                PostQuitMessage(0);
+            }
+            _ if message == *TASKBAR_CREATED && !IsWindowVisible(window).as_bool() => tray(window, NIM_ADD),
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
     }
     LRESULT(0)
 }
 
-/// Shows the widget as soon as it has numbers: at the start, and when it comes back from the taskbar.
+/// Shows the widget as soon as it has numbers: at the start, and when it comes back.
 fn start(window: HWND) {
+    tray(window, NIM_DELETE);
     set_style(window, WIDGET);
     move_to(window, place::current());
     APP.with_borrow_mut(|app| app.sensors.read()); // the averages count from here
     unsafe { SetTimer(Some(window), 1, 200, None) };
 }
 
-/// Leaves only a button in the taskbar, and reads nothing until that is clicked.
-fn minimize(window: HWND) {
+/// Hides the widget and stops reading, until `start`.
+fn stop(window: HWND) {
     hover(window, HTNOWHERE);
     unsafe {
         let _ = KillTimer(Some(window), 1);
-        set_style(window, MINIMIZED);
-        let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+        let _ = ShowWindow(window, SW_HIDE);
     }
+}
+
+/// Leaves only a button in the taskbar.
+fn minimize(window: HWND) {
+    stop(window);
+    set_style(window, MINIMIZED);
+    let _ = unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
+}
+
+/// Leaves only an icon next to the clock.
+fn tuck_away(window: HWND) {
+    stop(window);
+    tray(window, NIM_ADD);
 }
 
 /// Hides the window as well, because the taskbar looks at the style only when a window appears or goes.
@@ -149,6 +174,21 @@ fn set_style(window: HWND, style: WINDOW_EX_STYLE) {
         let _ = ShowWindow(window, SW_HIDE);
         SetWindowLongPtrW(window, GWL_EXSTYLE, style.0 as isize);
     }
+}
+
+/// Adds the icon next to the clock, or removes it.
+fn tray(window: HWND, action: NOTIFY_ICON_MESSAGE) {
+    let mut icon = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY,
+        hIcon: HICON(unsafe { GetClassLongPtrW(window, GCLP_HICON) } as _),
+        ..Default::default()
+    };
+    let name = unsafe { NAME.as_wide() };
+    icon.szTip[..name.len()].copy_from_slice(name);
+    let _ = unsafe { Shell_NotifyIconW(action, &icon) };
 }
 
 /// Shows the buttons while the mouse is on the widget.
@@ -172,23 +212,22 @@ fn redraw(window: HWND) {
     });
 }
 
-/// The point on the screen that a mouse message is about
-fn point(lparam: LPARAM) -> (i32, i32) {
-    (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32)
-}
-
 fn move_to(window: HWND, (x, y): (i32, i32)) {
     let _ = unsafe { SetWindowPos(window, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
-/// Shows the right-click menu and tells whether its only entry was chosen.
-fn menu(window: HWND, x: i32, y: i32) -> bool {
+/// Shows the right-click menu. Its only entry ends the program.
+fn menu(window: HWND) {
     unsafe {
+        let mut mouse = POINT::default();
+        let _ = GetCursorPos(&mut mouse);
         let menu = CreatePopupMenu().unwrap_or_default();
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Thoát"));
         let _ = SetForegroundWindow(window); // without this the menu ignores clicks elsewhere
-        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, x, y, None, window, None);
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, mouse.x, mouse.y, None, window, None);
         let _ = DestroyMenu(menu);
-        chosen.as_bool()
+        if chosen.as_bool() {
+            let _ = DestroyWindow(window);
+        }
     }
 }

@@ -18,9 +18,10 @@ Liếc sang màn phụ là biết CPU, RTX 5060, iGPU và RAM đang dùng bao nh
 ## Cách hoạt động
 
 - Luôn nằm trên các cửa sổ khác. Chỉ hiện trên taskbar và Alt+Tab lúc đang thu nhỏ, không cướp bàn phím lúc đang chơi game.
-- Kéo bằng chuột trái để dời chỗ. Vị trí được ghi vào một file cạnh file .exe để lần sau mở lại đúng chỗ. Chuột phải có mục "Thoát".
-- Rê chuột vào ô thì hai nút hiện ra ở giữa, phía trên: thu nhỏ và tắt.
-- Thu nhỏ: ô ẩn hẳn, ngừng đọc số, chỉ để lại biểu tượng trên taskbar. Bấm biểu tượng thì ô về chỗ cũ với số mới, và bàn phím trả lại cho cửa sổ đang dùng.
+- Kéo bằng chuột trái để dời chỗ. Vị trí được ghi vào một file cạnh file .exe để lần sau mở lại đúng chỗ.
+- Rê chuột vào ô thì hai nút hiện ra ở giữa, phía trên. Cả hai đều chỉ ẩn ô và ngừng đọc số: nút gạch ngang để lại biểu tượng trên taskbar, nút × để lại biểu tượng trong khay cạnh đồng hồ.
+- Bấm biểu tượng, hoặc mở lại file .exe, thì ô về chỗ cũ với số mới, và bàn phím trả lại cho cửa sổ đang dùng.
+- Tắt hẳn: chuột phải vào ô hoặc vào biểu tượng trong khay, chọn "Thoát".
 - Lần đầu mở, ô nằm ở góc dưới bên phải màn phụ. Khi màn phụ tắt hoặc rút ra, ô tạm sang màn chính, có lại màn phụ thì về chỗ cũ.
 - Cập nhật mỗi giây. Số nào không đọc được thì hiện "–" và thử lại ở giây sau (ví dụ lúc đang cập nhật driver).
 
@@ -50,6 +51,7 @@ Nhiệt độ và watt của RAM, lớp phủ trong game, đồ thị lịch s�
 - **Kiểu:** thanh ghim mép trên không che cửa sổ nhưng mất 56 px chiều cao và không dời được. Ô nổi dời được, đổi lại che một góc cửa sổ. *Người dùng chọn ô nổi.*
 - **Giao diện:** đồng hồ xe, ảnh nhiệt, kính mờ. *Người dùng chọn đồng hồ xe.*
 - **Thu nhỏ:** co thành ô bé vẫn hiện số, hoặc ẩn xuống taskbar. *Người dùng chọn ẩn xuống taskbar.*
+- **Nút ×:** cất vào khay cạnh đồng hồ như Zalo, Discord, hoặc ẩn xuống taskbar giống nút gạch ngang. *Người dùng chọn khay, vì × không được tắt hẳn chương trình.*
 - **Cách vẽ:** tự tính từng điểm ảnh bằng CPU, chữ nhờ GDI của Windows: cả chương trình dùng chưa tới 1 MB RAM. Direct2D cho hình y hệt nhưng tốn thêm khoảng 5 MB và hơn chục luồng. egui và Tauri còn nặng hơn. *Tôi chọn cách đầu vì người dùng cần cực nhẹ.*
 
 ## Đạt khi
@@ -58,5 +60,5 @@ Nhiệt độ và watt của RAM, lớp phủ trong game, đồ thị lịch s�
 - Khi CPU chạy nặng ổn định, nhiệt độ lệch không quá 5 °C so với cảm biến nhiệt của Windows.
 - Watt CPU cộng watt iGPU bằng số cả chip của Windows. % CPU và RAM khớp số của Windows.
 - Ô nằm đúng màn phụ, giống hình ở trên, không lấy mất bàn phím của cửa sổ đang dùng.
-- Lúc thu nhỏ không dùng CPU. Mở lại thì đúng chỗ, đúng cỡ, số mới.
+- Lúc ẩn, ở taskbar hay trong khay, không dùng CPU. Mở lại thì đúng chỗ, đúng cỡ, số mới.
 - Đo thật sau một phút chạy: đạt các mức RAM, CPU, VRAM ở phần Ràng buộc.

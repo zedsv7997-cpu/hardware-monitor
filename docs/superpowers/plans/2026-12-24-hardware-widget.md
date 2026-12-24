@@ -101,10 +101,19 @@ assert_eq!((parse("2600 40"), parse(""), parse("abc 1")), (Some((2600, 40)), Non
 
 - [x] Test trước: `hit` tìm đúng nút, phần còn lại để kéo; nút chỉ hiện khi `mouse != HTNOWHERE`; nền nút không che chữ VRAM; biểu tượng có nền trong suốt.
 - [x] `WM_NCMOUSEMOVE` và `WM_NCMOUSELEAVE` bật, tắt hai nút. Thu nhỏ: dừng đồng hồ hẹn giờ, đổi kiểu cửa sổ sang `APPWINDOW` lúc đang ẩn, rồi `SW_SHOWMINNOACTIVE`. Mở lại bắt ở `WM_SIZE`, lấy mốc mới cho các số trung bình, 200 ms sau hiện ô.
-- [x] Kiểm trên cửa sổ thật: có biểu tượng trên taskbar khi ẩn, 0 chu kỳ CPU khi ẩn, mở lại đúng chỗ và trả bàn phím, nút tắt thoát hẳn.
+- [x] Kiểm trên cửa sổ thật: có biểu tượng trên taskbar khi ẩn, 0 chu kỳ CPU khi ẩn, mở lại đúng chỗ và trả bàn phím.
 
 ### Task 6: Tối ưu
 
 - [x] Vẽ theo đoạn: cách viền 10 điểm ảnh thì 9 điểm kế tiếp cũng không chạm viền. Ảnh phải trùng từng byte với bản cũ ở mọi tỉ lệ.
 - [x] Bỏ `nvml-wrapper`, gọi thẳng 7 hàm của `nvml.dll`. Số phải trùng với bản cũ khi đọc cùng lúc.
 - [x] Bản release: `lto`, một codegen unit, `panic = "abort"`.
+
+### Task 7: Nút × cất ô vào khay
+
+**Files:** Modify `src/main.rs`, `Cargo.toml` (`Win32_UI_Shell`)
+
+- [x] `Shell_NotifyIconW`: thêm biểu tượng khi bấm ×, gỡ khi ô hiện lại hoặc khi thoát. Bấm trái mở lại, bấm phải ra menu "Thoát".
+- [x] Taskbar khởi động lại (`TaskbarCreated`) lúc ô đang nằm trong khay: thêm lại biểu tượng, nếu không sẽ không còn cách mở ô.
+- [x] Mở lại file .exe khi chương trình còn chạy: gọi ô đang có ra, không sinh ô thứ hai.
+- [x] Kiểm trên cửa sổ thật: × không thoát chương trình, 0 chu kỳ CPU khi ẩn, mở lại đúng chỗ, menu mở lại nhiều lần không tự tắt, cất ra vào 20 lần không tăng bộ nhớ, thoát không để lại biểu tượng.
