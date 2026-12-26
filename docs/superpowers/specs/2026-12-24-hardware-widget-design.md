@@ -19,7 +19,7 @@ Liếc sang màn phụ là biết CPU, RTX 5060, iGPU và RAM đang dùng bao nh
 ## Cách hoạt động
 
 - Luôn nằm trên các cửa sổ khác. Chỉ hiện trên taskbar và Alt+Tab lúc đang thu nhỏ, không cướp bàn phím lúc đang chơi game.
-- Kéo bằng chuột trái để dời chỗ. Vị trí được ghi vào một file cạnh file .exe để lần sau mở lại đúng chỗ.
+- Kéo bằng chuột trái để dời chỗ. Vị trí được ghi vào `%LOCALAPPDATA%\hardware-monitor-position.txt` để lần sau mở lại đúng chỗ, tính từ góc của màn đang chứa ô nên không lệch khi game đổi độ phân giải màn chính.
 - Rê chuột vào ô thì hai nút hiện ra ở giữa, phía trên. Cả hai đều chỉ ẩn ô và ngừng đọc số: nút gạch ngang để lại biểu tượng trên taskbar, nút × để lại biểu tượng trong khay cạnh đồng hồ.
 - Bấm biểu tượng, hoặc mở lại file .exe, thì ô về chỗ cũ với số mới, và bàn phím trả lại cho cửa sổ đang dùng.
 - Tắt hẳn: chuột phải vào ô hoặc vào biểu tượng trong khay, chọn "Thoát".

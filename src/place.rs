@@ -24,6 +24,10 @@ struct Screen {
     dpi: u32,
 }
 
+/// Whether it is on the main screen, and where, counted from the corner of that screen: the second screen shifts
+/// whenever another program changes the resolution of the main one.
+type Position = (bool, i32, i32);
+
 /// Where the widget belongs with the screens that are on right now
 pub fn current() -> (i32, i32) {
     let saved = fs::read_to_string(file()).ok();
@@ -31,29 +35,40 @@ pub fn current() -> (i32, i32) {
 }
 
 pub fn save(x: i32, y: i32) {
-    let _ = fs::write(file(), format!("{x} {y}"));
+    if let Some((primary, x, y)) = locate(x, y, &screens()) {
+        let _ = fs::write(file(), format!("{primary} {x} {y}"));
+    }
 }
 
+/// Not next to the .exe, because that may be in a folder where only administrators can write, such as C:\
 fn file() -> PathBuf {
-    std::env::current_exe().expect("path of the exe").with_file_name("position.txt")
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Windows sets it")).join("hardware-monitor-position.txt")
 }
 
-fn choose(saved: Option<(i32, i32)>, screens: &[Screen]) -> (i32, i32) {
-    let on_a_screen = |&(x, y): &(i32, i32)| {
-        let (x, y) = (x + WIDTH / 2, y + HEIGHT / 2);
-        screens.iter().any(|s| (s.full.left..s.full.right).contains(&x) && (s.full.top..s.full.bottom).contains(&y))
+fn locate(x: i32, y: i32, screens: &[Screen]) -> Option<Position> {
+    let (middle_x, middle_y) = (x + WIDTH / 2, y + HEIGHT / 2);
+    let holds = |s: &&Screen| (s.full.left..s.full.right).contains(&middle_x) && (s.full.top..s.full.bottom).contains(&middle_y);
+    screens.iter().find(holds).map(|s| (s.primary, x - s.full.left, y - s.full.top))
+}
+
+fn choose(saved: Option<Position>, screens: &[Screen]) -> (i32, i32) {
+    let restore = |(primary, x, y): Position| {
+        let screen = screens.iter().find(|s| s.primary == primary)?;
+        let (x, y) = (screen.full.left + x, screen.full.top + y);
+        locate(x, y, screens).map(|_| (x, y))
     };
     let corner = |screen: &Screen| {
         let scale = |length: i32| length * screen.dpi as i32 / 96;
         (screen.work.right - scale(WIDTH + MARGIN), screen.work.bottom - scale(HEIGHT + MARGIN))
     };
     let second = screens.iter().find(|s| !s.primary).or(screens.first());
-    saved.filter(on_a_screen).or(second.map(corner)).unwrap_or_default()
+    saved.and_then(restore).or(second.map(corner)).unwrap_or_default()
 }
 
-fn parse(text: &str) -> Option<(i32, i32)> {
-    let (x, y) = text.trim().split_once(' ')?;
-    Some((x.parse().ok()?, y.parse().ok()?))
+fn parse(text: &str) -> Option<Position> {
+    let (primary, position) = text.trim().split_once(' ')?;
+    let (x, y) = position.split_once(' ')?;
+    Some((primary.parse().ok()?, x.parse().ok()?, y.parse().ok()?))
 }
 
 fn screens() -> Vec<Screen> {
@@ -108,27 +123,38 @@ mod tests {
 
     #[test]
     fn returns_to_the_saved_position() {
-        assert_eq!(choose(Some((2600, 40)), &[laptop(), second()]), (2600, 40));
+        let screens = [laptop(), second()];
+        assert_eq!(choose(locate(2600, 40, &screens), &screens), (2600, 40));
+        assert_eq!(choose(locate(100, 40, &screens), &screens), (100, 40));
+    }
+
+    #[test]
+    fn stays_put_on_the_second_screen_while_a_game_lowers_the_resolution_of_the_laptop() {
+        let saved = locate(4226, 14, &[laptop(), second()]);
+        let (mut laptop, mut second) = (laptop(), second());
+        laptop.full.right = 1920;
+        (second.full.left, second.full.right) = (1920, 3840);
+        assert_eq!(choose(saved, &[laptop, second]), (3586, 14));
     }
 
     #[test]
     fn moves_to_the_laptop_while_the_second_screen_is_off() {
-        assert_eq!(choose(Some((2600, 40)), &[laptop()]), (2036, 732)); // twice the size there, at 200 %
+        assert_eq!(choose(Some((false, 40, 40)), &[laptop()]), (2036, 732)); // twice the size there, at 200 %
     }
 
     #[test]
-    fn reads_positions_including_screens_on_the_left() {
-        assert_eq!(parse("2600 40"), Some((2600, 40)));
-        assert_eq!(parse("-1900 40\r\n"), Some((-1900, 40)));
+    fn reads_positions_including_those_over_the_edge() {
+        assert_eq!(parse("false 1666 14"), Some((false, 1666, 14)));
+        assert_eq!(parse("true -20 40\r\n"), Some((true, -20, 40)));
     }
 
     #[test]
     fn ignores_a_damaged_position() {
-        assert_eq!(["", "2600", "abc 1", "99999999999 1"].map(parse), [None; 4]);
+        assert_eq!(["", "2600 40", "false abc 1", "false 99999999999 1"].map(parse), [None; 4]);
     }
 
     #[test]
     fn survives_every_screen_being_off() {
-        assert_eq!(choose(Some((2600, 40)), &[]), (0, 0));
+        assert_eq!(choose(Some((false, 40, 40)), &[]), (0, 0));
     }
 }
