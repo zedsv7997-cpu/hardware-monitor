@@ -11,34 +11,51 @@ use windows::{
 
 use crate::sensors::{Memory, Part, Reading};
 
-/// Size at 96 dpi. All coordinates below are in the same unit.
-pub const WIDTH: i32 = 556;
-pub const HEIGHT: i32 = 212;
+/// Size at 96 dpi (222×346 card + soft drop-shadow margin). All coordinates below are in the same unit.
+pub const WIDTH: i32 = 238;
+pub const HEIGHT: i32 = 362;
 
-const CENTER_Y: f32 = 106.0;
-const CPU_X: f32 = 106.0;
-const GPU_X: f32 = 450.0;
-const COLUMN_LEFT: f32 = 215.0;
-const COLUMN_RIGHT: f32 = 341.0;
-const TICKS: usize = 51; // one per 2 %, plus the one at zero
+const OX: f32 = 8.0;
+const OY: f32 = 6.0;
+const CW: f32 = 222.0;
+const CH: f32 = 346.0;
+const CR: f32 = 20.0;
 
-const PANEL: u32 = 0x14181b;
-const INK: u32 = 0xf4f7f8;
-const MUTED: u32 = 0xa9b4bb;
-const UNLIT: u32 = 0x3a4349;
-const REDLINE: u32 = 0x6b2f28;
-const RED: u32 = 0xe93a2e;
+const CARD_ALPHA: f32 = 0.96;
+
+const BG_TOP: u32 = 0x121821;
+const BG_BOTTOM: u32 = 0x0b0f15;
+const TILE_HERO: u32 = 0x151c25;
+const TILE_SUB: u32 = 0x131922;
+const TILE_BORDER: u32 = 0x262e39;
+const TRACK: u32 = 0x262e38;
+
+const INK: u32 = 0xf4f7fa;
+const WHITE: u32 = 0xffffff;
+const SILVER: u32 = 0xd4e0ea;
+const MUTED: u32 = 0x8d9eae;
+const DIM: u32 = 0x6e8092;
+const BTN_HOVER: u32 = 0x2e3b49;
+const RED: u32 = 0xe53945;
 const MISSING: &str = "–";
 
-/// The buttons by their Windows names, each with its left, top, right and bottom: from the edge of the panel to the text
-const BUTTONS: [(u32, [f32; 4]); 2] = [(HTMINBUTTON, [297.0, 22.0, 322.0, 41.0]), (HTCLOSE, [322.0, 22.0, 347.0, 41.0])];
+/// The buttons by their Windows names, each with its left, top, right and bottom in the header bar.
+/// Odd dimensions (23×19) center the `–` and `×` glyphs cleanly on pixel centers at 96 dpi.
+const BUTTONS: [(u32, [f32; 4]); 2] = [
+    (HTMINBUTTON, [OX + 158.0, OY + 8.0, OX + 181.0, OY + 27.0]),
+    (HTCLOSE, [OX + 184.0, OY + 8.0, OX + 207.0, OY + 27.0]),
+];
 
 type Font = (f32, PCWSTR);
-const LABEL: Font = (15.0, w!("Bahnschrift"));
-const VALUE: Font = (16.0, w!("Bahnschrift"));
-const WATTS: Font = (20.0, w!("Bahnschrift"));
-const USAGE: Font = (21.0, w!("Bahnschrift SemiBold"));
-const TEMP: Font = (52.0, w!("Bahnschrift SemiBold"));
+const HEADER_FONT: Font = (11.5, w!("Bahnschrift SemiBold"));
+const LABEL_FONT: Font = (12.0, w!("Bahnschrift SemiBold"));
+const SUB_FONT: Font = (13.0, w!("Bahnschrift"));
+const VALUE_FONT: Font = (13.5, w!("Bahnschrift SemiBold"));
+const WATTS_FONT: Font = (14.5, w!("Bahnschrift"));
+const USAGE_FONT: Font = (23.0, w!("Bahnschrift SemiBold"));
+const USAGE_UNIT_FONT: Font = (14.0, w!("Bahnschrift SemiBold"));
+const TEMP_FONT: Font = (40.0, w!("Bahnschrift SemiBold"));
+const TEMP_DEG_FONT: Font = (22.0, w!("Bahnschrift"));
 
 /// What is at a point of the widget, as Windows calls it: a button, or a caption to drag the widget by.
 pub fn hit(x: f32, y: f32) -> u32 {
@@ -86,70 +103,219 @@ struct Canvas {
 impl Canvas {
     fn draw(&mut self, reading: &Reading, mouse: u32) {
         let Reading { cpu, gpu, igpu, vram, ram } = reading;
-        self.pixels().fill(PANEL);
         unsafe { SetBkMode(self.dc, TRANSPARENT) };
 
-        self.dial(CPU_X, "CPU", cpu);
-        self.dial(GPU_X, "RTX 5060", gpu);
+        // Base vertical obsidian gradient across the bitmap
+        self.fill_background();
 
-        for (y, label, memory) in [(54.0, "VRAM", vram), (98.0, "RAM", ram)] {
-            let value = memory.map_or(MISSING.into(), gigabytes);
-            self.gauge(y, label, &value, memory.map_or(0.0, |m| 100.0 * m.used / m.total), INK);
+        // Outer specular border (top-lit rim)
+        self.fill(
+            [OX - 1.0, OY - 1.0, OX + CW + 1.0, OY + CH + 1.0],
+            outer_rim,
+            |px, py| (rounded_rect(px - OX, py - OY, CW, CH, CR) + 0.6).abs() - 0.65,
+        );
+
+        // Header bar: chip icon + HARDWARE label + optional hover buttons
+        self.header(mouse);
+
+        // Hero cards: CPU & RTX 5060
+        self.hero_card(36.0, "CPU", cpu);
+        self.hero_card(128.0, "RTX 5060", gpu);
+
+        // Memory card: VRAM + RAM
+        self.memory_card(*vram, *ram);
+
+        // Compact iGPU card
+        self.igpu_card(igpu);
+
+        // Cut out outer silhouette with smooth anti-aliased drop shadow & smoked-glass alpha
+        self.cut_out_with_shadow();
+    }
+
+    fn fill_background(&mut self) {
+        let (w, h, scale) = (self.size.cx as usize, self.size.cy as usize, self.scale);
+        let pixels = self.pixels();
+        for row in 0..h {
+            let ly = (row as f32 + 0.5) / scale - OY;
+            let color = mix(BG_TOP, BG_BOTTOM, (ly / CH).clamp(0.0, 1.0));
+            pixels[row * w..(row + 1) * w].fill(color);
         }
-        self.gauge(142.0, "iGPU", &whole(igpu.usage, "%"), igpu.usage.unwrap_or(0.0), igpu.temp.map_or(INK, heat));
-        self.text(&whole(igpu.temp, "°"), COLUMN_LEFT, 175.0, VALUE, TA_LEFT, INK);
-        let watts = igpu.watts.map_or(MISSING.into(), |w| format!("~{w:.0} W")); // an estimate, see `split_watts`
-        self.text(&watts, COLUMN_RIGHT, 175.0, VALUE, TA_RIGHT, INK);
+    }
+
+    fn header(&mut self, mouse: u32) {
+        // Minimal chip icon at local (16..26, 13..23)
+        let (ix, iy) = (OX + 16.0, OY + 13.0);
+        self.fill(
+            [ix - 1.5, iy - 1.5, ix + 11.5, iy + 11.5],
+            |_| DIM,
+            |px, py| rounded_rect(px - ix, py - iy, 10.0, 10.0, 2.5).abs() - 0.7,
+        );
+        self.fill(
+            [ix + 2.0, iy + 2.0, ix + 8.0, iy + 8.0],
+            |_| DIM,
+            |px, py| rounded_rect(px - (ix + 3.0), py - (iy + 3.0), 4.0, 4.0, 1.0),
+        );
+
+        self.text("HARDWARE", OX + 33.0, OY + 22.0, HEADER_FONT, TA_LEFT, DIM);
 
         if mouse != HTNOWHERE {
             self.buttons(mouse);
         }
-
-        // the dials and the panel between them
-        self.cut_out(|x, y| {
-            let y = (y - CENTER_Y).abs();
-            let dials = length((x - CPU_X).abs().min((x - GPU_X).abs()), y) - 105.0;
-            dials.min((CPU_X - x).max(x - GPU_X).max(y - 84.0))
-        });
     }
 
-    fn dial(&mut self, x: f32, name: &str, part: &Part) {
-        let color = part.temp.map_or(INK, heat);
-        self.fill([x - 101.0, 5.0, x + 101.0, 207.0], rim, |px, py| (length(px - x, py - CENTER_Y) - 99.0).abs() - 1.25);
+    fn hero_card(&mut self, ly: f32, name: &str, part: &Part) {
+        let (x, y, w, h, r) = (OX + 12.0, OY + ly, 198.0, 84.0, 12.0);
+        let temp = finite(part.temp);
+        let usage = finite(part.usage);
+        let watts = finite(part.watts);
+        let color = temp.map_or(INK, heat);
 
-        let lit = lit(part.usage.unwrap_or(0.0));
-        for i in 0..TICKS {
-            let (sin, cos) = (135.0 + 270.0 * i as f32 / (TICKS - 1) as f32).to_radians().sin_cos();
-            let inner = if i % 5 == 0 { 72.0 } else { 77.0 };
-            let (middle, half) = ((inner + 89.0) / 2.0, (89.0 - inner) / 2.0);
-            let (cx, cy) = (x + middle * cos, CENTER_Y + middle * sin);
-            let color = if i < lit { color } else if i > 45 { REDLINE } else { UNLIT };
-            let distance = |px: f32, py: f32| {
-                let (dx, dy) = (px - cx, py - cy);
-                ((dx * cos + dy * sin).abs() - half).max((dy * cos - dx * sin).abs() - 1.8)
+        // Recessed tile fill with soft radial thermal wash clipped cleanly to the rounded tile
+        let scale = self.scale;
+        let has_temp = temp.is_some();
+        self.fill_xy([x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0], |px, py| {
+            let cov = if (px >= x + r && px <= x + w - r && py >= y + 1.0 && py <= y + h - 1.0)
+                || (py >= y + r && py <= y + h - r && px >= x + 1.0 && px <= x + w - 1.0)
+            {
+                1.0
+            } else {
+                let d = rounded_rect(px - x, py - y, w, h, r);
+                let c = (0.5 - d * scale).clamp(0.0, 1.0);
+                if c == 0.0 {
+                    return None;
+                }
+                c
             };
-            let (wide, high) = (half * cos.abs() + 2.8, half * sin.abs() + 2.8); // with half the width, and 1 for the soft edge
-            self.fill([cx - wide, cy - high, cx + wide, cy + high], |_| color, distance);
+            let fill_color = if has_temp {
+                let (dx, dy) = ((px - (x + 34.0)) / 88.0, (py - (y + 42.0)) / 54.0);
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq < 1.0 {
+                    let t = 1.0 - dist_sq.sqrt();
+                    mix(TILE_HERO, color, 0.17 * t * t)
+                } else {
+                    TILE_HERO
+                }
+            } else {
+                TILE_HERO
+            };
+            Some((fill_color, cov))
+        });
+
+        // Subtle 1px tile border (drawn before spine so the glowing left accent sits cleanly on top)
+        self.fill(
+            [x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0],
+            |_| TILE_BORDER,
+            |px, py| (rounded_rect(px - x, py - y, w, h, r) + 0.5).abs() - 0.5,
+        );
+
+        // Glowing left vertical thermal accent spine (3.5 × 60, rx = 1.75)
+        self.fill(
+            [x - 0.5, y + 11.0, x + 4.5, y + 73.0],
+            |_| color,
+            |px, py| rounded_rect(px - x, py - (y + 12.0), 3.5, 60.0, 1.75),
+        );
+
+        // Header row: component name + watts
+        self.text(name, x + 14.0, y + 21.0, LABEL_FONT, TA_LEFT, MUTED);
+        self.text(&whole(watts, " W"), x + 185.0, y + 21.0, WATTS_FONT, TA_RIGHT, SILVER);
+
+        // Main row: hero temperature (with crisp superscript °) + usage %
+        if let Some(temp) = temp {
+            let num = format!("{temp:.0}");
+            let num_w = self.measure(&num, TEMP_FONT);
+            self.text(&num, x + 14.0, y + 60.0, TEMP_FONT, TA_LEFT, WHITE);
+            self.text("°", x + 14.0 + num_w + 1.0, y + 45.5, TEMP_DEG_FONT, TA_LEFT, MUTED);
+        } else {
+            self.text(MISSING, x + 14.0, y + 60.0, TEMP_FONT, TA_LEFT, WHITE);
         }
 
-        self.text(name, x, CENTER_Y - 32.0, LABEL, TA_CENTER, MUTED);
-        self.text(&whole(part.temp, "°"), x + 7.0, CENTER_Y + 17.0, TEMP, TA_CENTER, INK); // shifted so the digits look centred
-        self.text(&whole(part.watts, " W"), x, CENTER_Y + 44.0, WATTS, TA_CENTER, INK);
-        self.text(&whole(part.usage, "%"), x, CENTER_Y + 84.0, USAGE, TA_CENTER, color);
+        if let Some(usage) = usage {
+            let num = format!("{usage:.0}");
+            let pct_w = self.measure("%", USAGE_UNIT_FONT);
+            self.text("%", x + 185.0, y + 58.0, USAGE_UNIT_FONT, TA_RIGHT, color);
+            self.text(&num, x + 185.0 - pct_w - 0.5, y + 58.0, USAGE_FONT, TA_RIGHT, color);
+        } else {
+            self.text(MISSING, x + 185.0, y + 58.0, USAGE_FONT, TA_RIGHT, color);
+        }
+
+        // Sleek horizontal gradient usage bar (171 × 5)
+        let start = mix(TILE_HERO, color, 0.55);
+        self.gradient_bar(x + 14.0, y + 69.0, 171.0, 5.0, usage.unwrap_or(0.0), start, color);
     }
 
-    /// A line of the middle column, with a bar under it
-    fn gauge(&mut self, y: f32, label: &str, value: &str, percent: f32, color: u32) {
-        self.text(label, COLUMN_LEFT, y, LABEL, TA_LEFT, MUTED);
-        self.text(value, COLUMN_RIGHT, y, VALUE, TA_RIGHT, INK);
-        let width = COLUMN_RIGHT - COLUMN_LEFT;
-        for (width, color) in [(width, UNLIT), (width * percent / 100.0, color)] {
-            // a bar with round ends: everything within 2.5 of its middle line
-            let (left, right) = (COLUMN_LEFT + 2.5, COLUMN_LEFT + (width - 2.5).max(2.5));
-            let distance = |px: f32, py: f32| length(px - px.clamp(left, right), py - y - 10.5) - 2.5;
-            if width > 0.0 {
-                self.fill([COLUMN_LEFT, y + 8.0, right + 2.5, y + 13.0], |_| color, distance);
-            }
+    fn memory_card(&mut self, vram: Option<Memory>, ram: Option<Memory>) {
+        let (x, y, w, h, r) = (OX + 12.0, OY + 220.0, 198.0, 64.0, 12.0);
+        self.tile_box(x, y, w, h, r, TILE_SUB);
+
+        for (offset_y, label, memory, is_vram) in [(18.5, "VRAM", vram, true), (46.0, "RAM", ram, false)] {
+            let valid = memory.filter(|m| m.used.is_finite() && m.total.is_finite() && m.total > 0.0);
+            let pct = valid.map_or(0.0, |m| (100.0 * m.used / m.total).clamp(0.0, 100.0));
+            let (from, to) = mem_gradient(pct, is_vram);
+            self.text(label, x + 12.0, y + offset_y, LABEL_FONT, TA_LEFT, MUTED);
+            self.text(&valid.map_or(MISSING.into(), gigabytes), x + 186.0, y + offset_y, VALUE_FONT, TA_RIGHT, INK);
+            self.gradient_bar(x + 12.0, y + offset_y + 6.0, 174.0, 4.5, pct, from, to);
+        }
+    }
+
+    fn igpu_card(&mut self, igpu: &Part) {
+        let (x, y, w, h, r) = (OX + 12.0, OY + 292.0, 198.0, 42.0, 11.0);
+        let temp = finite(igpu.temp);
+        let usage = finite(igpu.usage);
+        let watts = finite(igpu.watts);
+        let color = temp.map_or(INK, heat);
+        self.tile_box(x, y, w, h, r, TILE_SUB);
+
+        // Thermal live dot
+        let (dx, dy) = (x + 13.0, y + 15.5);
+        self.fill([dx - 4.0, dy - 4.0, dx + 4.0, dy + 4.0], |_| color, |px, py| length(px - dx, py - dy) - 2.8);
+
+        // Left: iGPU + %
+        self.text("iGPU", x + 21.0, y + 19.5, LABEL_FONT, TA_LEFT, MUTED);
+        self.text(&whole(usage, "%"), x + 53.0, y + 19.5, VALUE_FONT, TA_LEFT, color);
+
+        // Right: temp° ~wattsW
+        let temp_str = whole(temp, "°");
+        let watts_str = watts.map_or(MISSING.into(), |w| format!("~{w:.0}W"));
+        let right_text = format!("{temp_str}  {watts_str}");
+        self.text(&right_text, x + 186.0, y + 19.5, SUB_FONT, TA_RIGHT, SILVER);
+
+        // Sleek bottom bar
+        let start = mix(TILE_SUB, color, 0.55);
+        self.gradient_bar(x + 12.0, y + 29.0, 174.0, 4.0, usage.unwrap_or(0.0), start, color);
+    }
+
+    fn tile_box(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill_color: u32) {
+        self.fill(
+            [x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0],
+            |_| fill_color,
+            |px, py| rounded_rect(px - x, py - y, w, h, r),
+        );
+        self.fill(
+            [x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0],
+            |_| TILE_BORDER,
+            |px, py| (rounded_rect(px - x, py - y, w, h, r) + 0.5).abs() - 0.5,
+        );
+    }
+
+    fn gradient_bar(&mut self, x: f32, y: f32, w: f32, h: f32, percent: f32, from: u32, to: u32) {
+        let r = h / 2.0;
+        // Background track
+        self.fill([x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0], |_| TRACK, |px, py| rounded_rect(px - x, py - y, w, h, r));
+
+        // Active fill with horizontal gradient
+        let pct = if percent.is_finite() { percent.clamp(0.0, 100.0) } else { 0.0 };
+        let fill_w = (w * pct / 100.0).max(if pct > 0.0 { h } else { 0.0 });
+        if fill_w > 0.0 {
+            let scale = self.scale;
+            self.fill_xy([x - 1.0, y - 1.0, x + fill_w + 1.0, y + h + 1.0], |px, py| {
+                let d = rounded_rect(px - x, py - y, fill_w, h, r);
+                let cov = (0.5 - d * scale).clamp(0.0, 1.0);
+                if cov == 0.0 {
+                    return None;
+                }
+                let t = ((px - x) / fill_w.max(1.0)).clamp(0.0, 1.0);
+                Some((mix(from, to, t), cov))
+            });
         }
     }
 
@@ -159,11 +325,9 @@ impl Canvas {
             let (x, y) = ((left + right) / 2.0, (top + bottom) / 2.0);
             let mut color = MUTED;
             if button == mouse {
-                color = INK;
-                let back = if button == HTCLOSE { RED } else { UNLIT };
-                // a box with round corners
-                let distance = |px: f32, py: f32| length(((px - x).abs() - 8.5).max(0.0), ((py - y).abs() - 5.5).max(0.0)) - 4.0;
-                self.fill(area, |_| back, distance);
+                color = WHITE;
+                let back = if button == HTCLOSE { RED } else { BTN_HOVER };
+                self.fill(area, |_| back, |px, py| rounded_rect(px - left, py - top, right - left, bottom - top, 6.0));
             }
             let line = |along: f32, across: f32, half: f32| (along.abs() - half).max(across.abs() - 0.8);
             if button == HTMINBUTTON {
@@ -171,36 +335,60 @@ impl Canvas {
             } else {
                 let cross = |px: f32, py: f32| {
                     let (down, up) = ((px - x + py - y) * FRAC_1_SQRT_2, (px - x - py + y) * FRAC_1_SQRT_2);
-                    line(down, up, 5.4).min(line(up, down, 5.4))
+                    line(down, up, 4.6).min(line(up, down, 4.6))
                 };
                 self.fill(area, |_| color, cross);
             }
         }
     }
 
-    /// `align` says where `x` is on the text: at its left, its centre or its right.
-    fn text(&self, text: &str, x: f32, baseline: f32, (size, face): Font, align: TEXT_ALIGN_OPTIONS, color: u32) {
-        let text: Vec<u16> = text.encode_utf16().collect();
-        let pixels = |length: f32| (length * self.scale).round() as i32;
+    fn create_font(&self, (size, face): Font) -> HFONT {
+        let height = -(size * self.scale).round() as i32;
         unsafe {
-            let font = CreateFontW(
-                -pixels(size), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, face,
-            );
+            CreateFontW(
+                height, 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, face,
+            )
+        }
+    }
+
+    fn measure(&self, text: &str, font_spec: Font) -> f32 {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let mut sz = SIZE::default();
+        unsafe {
+            let font = self.create_font(font_spec);
+            let previous = SelectObject(self.dc, font.into());
+            let _ = GetTextExtentPoint32W(self.dc, &utf16, &mut sz);
+            SelectObject(self.dc, previous);
+            let _ = DeleteObject(font.into());
+        }
+        sz.cx as f32 / self.scale
+    }
+
+    /// `align` says where `x` is on the text: at its left, its centre or its right.
+    fn text(&self, text: &str, x: f32, baseline: f32, font_spec: Font, align: TEXT_ALIGN_OPTIONS, color: u32) {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let px = |length: f32| (length * self.scale).round() as i32;
+        unsafe {
+            let font = self.create_font(font_spec);
             let previous = SelectObject(self.dc, font.into());
             SetTextColor(self.dc, COLORREF(color.swap_bytes() >> 8)); // GDI wants BGR
             SetTextAlign(self.dc, align | TA_BASELINE);
-            let _ = TextOutW(self.dc, pixels(x), pixels(baseline), &text);
+            let _ = TextOutW(self.dc, px(x), px(baseline), &utf16);
             SelectObject(self.dc, previous);
             let _ = DeleteObject(font.into());
         }
     }
 
-    /// Fills a shape with smooth edges. `area` is a box around it, `distance` how far a point is outside of it.
+    /// Fills a shape with smooth edges using fast horizontal run-skipping.
     fn fill(&mut self, area: [f32; 4], color: impl Fn(f32) -> u32, distance: impl Fn(f32, f32) -> f32) {
         let [left, top, right, bottom] = area.map(|edge| edge * self.scale);
-        for row in top as usize..bottom.ceil() as usize {
+        let y0 = (top.floor().max(0.0) as usize).min(self.size.cy as usize);
+        let y1 = (bottom.ceil().max(0.0) as usize).min(self.size.cy as usize);
+        let x0 = (left.floor().max(0.0) as usize).min(self.size.cx as usize);
+        let x1 = (right.ceil().max(0.0) as usize).min(self.size.cx as usize);
+        for row in y0..y1 {
             let color = color((row as f32 + 0.5) / self.scale);
-            self.cover(row, left as usize..right.ceil() as usize, &distance, |pixels, coverage| {
+            self.cover(row, x0..x1, &distance, |pixels, coverage| {
                 if coverage > 0.0 {
                     pixels.iter_mut().for_each(|pixel| *pixel = mix(*pixel, color, coverage));
                 }
@@ -208,25 +396,77 @@ impl Canvas {
         }
     }
 
-    /// Makes everything outside of a shape transparent. For `distance` see `fill`.
-    fn cut_out(&mut self, distance: impl Fn(f32, f32) -> f32) {
-        let _ = unsafe { GdiFlush() };
-        for row in 0..self.size.cy as usize {
-            self.cover(row, 0..self.size.cx as usize, &distance, |pixels, coverage| {
-                if coverage == 0.0 {
-                    pixels.fill(0);
-                } else if coverage == 1.0 {
-                    pixels.iter_mut().for_each(|pixel| *pixel |= 0xff << 24);
-                } else {
-                    let alpha = ((coverage * 255.0) as u32) << 24;
-                    pixels.iter_mut().for_each(|pixel| *pixel = mix(0, *pixel, coverage) | alpha); // UpdateLayeredWindow wants it premultiplied
+    /// Fills a bounded region where each pixel can compute its own `(color, coverage)` (for radial glows & horizontal gradients).
+    fn fill_xy(&mut self, area: [f32; 4], sample: impl Fn(f32, f32) -> Option<(u32, f32)>) {
+        let [left, top, right, bottom] = area.map(|edge| edge * self.scale);
+        let (w, h, scale) = (self.size.cx as usize, self.size.cy as usize, self.scale);
+        let y0 = (top.floor().max(0.0) as usize).min(h);
+        let y1 = (bottom.ceil().max(0.0) as usize).min(h);
+        let x0 = (left.floor().max(0.0) as usize).min(w);
+        let x1 = (right.ceil().max(0.0) as usize).min(w);
+        let pixels = self.pixels();
+        for row in y0..y1 {
+            let py = (row as f32 + 0.5) / scale;
+            let base = row * w;
+            for col in x0..x1 {
+                let px = (col as f32 + 0.5) / scale;
+                if let Some((color, cov)) = sample(px, py) {
+                    pixels[base + col] = mix(pixels[base + col], color, cov);
                 }
-            });
+            }
         }
     }
 
-    /// Tells `draw` how much of the pixels in a row a shape covers, from 0 to 1. They come in runs, which saves most of
-    /// the work: 10 pixels away from the edge of the shape, the next 9 cannot be on it either.
+    /// Cuts out the rounded card silhouette with smoked-glass alpha inside and a smooth Porter-Duff drop shadow outside.
+    fn cut_out_with_shadow(&mut self) {
+        let _ = unsafe { GdiFlush() };
+        let (w, h, scale) = (self.size.cx as usize, self.size.cy as usize, self.scale);
+        let pixels = self.pixels();
+        let card_alpha_u32 = (CARD_ALPHA * 255.0 + 0.5) as u32;
+
+        for row in 0..h {
+            let py = (row as f32 + 0.5) / scale;
+            let base = row * w;
+            let in_mid_y = py >= OY + CR && py <= OY + CH - CR;
+            let in_inner_y = py >= OY + 1.0 && py <= OY + CH - 1.0;
+            for col in 0..w {
+                let px = (col as f32 + 0.5) / scale;
+                // Fast path: pixels strictly inside the rounded rect's two inner axis-aligned rectangles need no SDF sqrt.
+                if (in_mid_y && px >= OX + 1.0 && px <= OX + CW - 1.0)
+                    || (in_inner_y && px >= OX + CR && px <= OX + CW - CR)
+                {
+                    pixels[base + col] = premul(pixels[base + col], card_alpha_u32) | (card_alpha_u32 << 24);
+                    continue;
+                }
+                let d = rounded_rect(px - OX, py - OY, CW, CH, CR);
+                let cov = (0.5 - d * scale).clamp(0.0, 1.0);
+                if cov == 1.0 {
+                    pixels[base + col] = premul(pixels[base + col], card_alpha_u32) | (card_alpha_u32 << 24);
+                } else {
+                    // Soft downward-offset ambient drop shadow outside the card (fades to 0 before bitmap edges at all DPIs)
+                    let ds = rounded_rect(px - OX, py - (OY + 3.0), CW, CH, CR).max(0.0);
+                    let shadow = if ds < 6.0 {
+                        let t = 1.0 - ds / 6.0;
+                        0.46 * t * t * t
+                    } else {
+                        0.0
+                    };
+                    if cov == 0.0 {
+                        let a = (shadow * 255.0 + 0.5) as u32;
+                        pixels[base + col] = a << 24; // premultiplied black shadow (0 when a == 0)
+                    } else {
+                        // Smooth anti-aliased edge of card composited OVER black drop shadow
+                        let src_a = cov * CARD_ALPHA;
+                        let out_a = ((src_a + (1.0 - src_a) * shadow) * 255.0 + 0.5) as u32;
+                        let src_a_u32 = (src_a * 255.0 + 0.5) as u32;
+                        pixels[base + col] = premul(pixels[base + col], src_a_u32) | (out_a << 24);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tells `draw` how much of the pixels in a row a shape covers, from 0 to 1, skipping uniform interior/exterior runs.
     fn cover(&mut self, row: usize, columns: Range<usize>, distance: impl Fn(f32, f32) -> f32, draw: impl Fn(&mut [u32], f32)) {
         let (scale, start) = (self.scale, row * self.size.cx as usize);
         let y = (row as f32 + 0.5) / scale;
@@ -244,44 +484,97 @@ impl Canvas {
     }
 }
 
+/// Signed distance to a rounded rectangle with top-left `(0, 0)`, size `(w, h)`, and corner radius `r`.
+fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (hx, hy) = (w * 0.5 - r, h * 0.5 - r);
+    let (qx, qy) = ((x - w * 0.5).abs() - hx, (y - h * 0.5).abs() - hy);
+    length(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
 fn length(x: f32, y: f32) -> f32 {
     (x * x + y * y).sqrt()
 }
 
+/// Exact integer premultiplication of `0x00RRGGBB` by `alpha` (`0..=255`), matching `(c * alpha + 127) / 255`.
+#[inline(always)]
+fn premul(rgb: u32, alpha: u32) -> u32 {
+    let r = (rgb >> 16) & 0xff;
+    let g = (rgb >> 8) & 0xff;
+    let b = rgb & 0xff;
+    let scale = |c: u32| {
+        let t = c * alpha + 128;
+        (t + (t >> 8)) >> 8
+    };
+    (scale(r) << 16) | (scale(g) << 8) | scale(b)
+}
+
 /// Blends two colours, `share` being the part of the second one.
+#[inline(always)]
 fn mix(from: u32, to: u32, share: f32) -> u32 {
-    [16, 8, 0].into_iter().fold(0, |rgb, shift| {
-        let (a, b) = ((from >> shift & 0xff) as f32, (to >> shift & 0xff) as f32);
-        rgb << 8 | (a + (b - a) * share + 0.5) as u32
-    })
+    let w = if share.is_finite() { (share.clamp(0.0, 1.0) * 256.0 + 0.5) as u32 } else { 0 };
+    if w == 0 {
+        return from;
+    }
+    if w >= 256 {
+        return to;
+    }
+    let inv = 256 - w;
+    let blend = |shift: u32| {
+        let a = (from >> shift) & 0xff;
+        let b = (to >> shift) & 0xff;
+        (a * inv + b * w + 128) >> 8
+    };
+    (blend(16) << 16) | (blend(8) << 8) | blend(0)
+}
+
+fn finite(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite())
 }
 
 fn gradient(stops: &[(f32, u32)], at: f32) -> u32 {
+    if !at.is_finite() {
+        return stops[0].1;
+    }
     let next = stops.iter().position(|stop| stop.0 >= at).unwrap_or(stops.len() - 1).max(1);
     let ((start, from), (end, to)) = (stops[next - 1], stops[next]);
     mix(from, to, ((at - start) / (end - start)).clamp(0.0, 1.0))
 }
 
-/// Pale when cool, then amber, orange and red
+/// Modern Cyan → Sky → Gold → Amber → Orange → Crimson thermal ramp.
 fn heat(celsius: f32) -> u32 {
-    gradient(&[(45.0, 0xd7e8ee), (60.0, 0xf4dda8), (72.0, 0xf7b15a), (82.0, 0xf47a3a), (92.0, RED)], celsius)
+    gradient(
+        &[
+            (42.0, 0x67e8f9),
+            (56.0, 0x93d9fc),
+            (66.0, 0xfcd376),
+            (76.0, 0xf99d3f),
+            (84.0, 0xf7663a),
+            (92.0, 0xf03848),
+        ],
+        celsius,
+    )
 }
 
-/// The rim of a dial at height `y`, lit from above
-fn rim(y: f32) -> u32 {
-    gradient(&[(7.0, 0x6d7b84), (116.0, 0x2a3237), (205.0, 0x1c2226)], y)
-}
-
-/// How many ticks light up for a usage in percent
-fn lit(usage: f32) -> usize {
-    match usage.round() as usize {
-        0 => 0,
-        percent => percent / 2 + 1,
+/// Horizontal bar gradient for VRAM and RAM, shifting to amber/crimson when nearly full.
+fn mem_gradient(percent: f32, is_vram: bool) -> (u32, u32) {
+    if percent >= 90.0 {
+        (0xfb923c, 0xf43f5e)
+    } else if percent >= 80.0 {
+        (0xfbbf24, 0xf97316)
+    } else if is_vram {
+        (0x38bdf8, 0x818cf8)
+    } else {
+        (0x5eead4, 0x93c5fd)
     }
 }
 
+/// Specular outer rim of the Side Dock card, lit subtly from above.
+fn outer_rim(y: f32) -> u32 {
+    gradient(&[(OY, 0x454f5b), (OY + CH * 0.4, 0x252d37), (OY + CH, 0x191f28)], y)
+}
+
 fn whole(value: Option<f32>, unit: &str) -> String {
-    value.map_or(MISSING.into(), |v| format!("{v:.0}{unit}"))
+    finite(value).map_or(MISSING.into(), |v| format!("{v:.0}{unit}"))
 }
 
 fn gigabytes(memory: Memory) -> String {
@@ -294,7 +587,7 @@ mod tests {
     use crate::sensors::Part;
     use windows::Win32::{
         System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW},
+        UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW},
     };
 
     fn rgb(dc: HDC, x: i32, y: i32) -> u32 {
@@ -302,16 +595,19 @@ mod tests {
     }
 
     #[test]
-    fn heat_goes_from_pale_to_red() {
-        assert_eq!(heat(20.0), 0xd7e8ee);
-        assert_eq!(heat(60.0), 0xf4dda8);
-        assert_eq!(heat(66.0), 0xf6c781); // halfway between the stops at 60 and 72
-        assert_eq!(heat(99.0), 0xe93a2e);
+    fn heat_goes_from_cyan_to_crimson() {
+        assert_eq!(heat(30.0), 0x67e8f9);
+        assert_eq!(heat(66.0), 0xfcd376);
+        assert_eq!(heat(71.0), 0xfbb85b); // halfway between 66 and 76
+        assert_eq!(heat(98.0), 0xf03848);
     }
 
     #[test]
-    fn each_lit_tick_is_two_percent() {
-        assert_eq!([0.0, 0.4, 1.0, 50.0, 100.0].map(lit), [0, 0, 1, 26, 51]);
+    fn memory_bar_shifts_warm_above_80_and_red_above_90() {
+        assert_eq!(mem_gradient(40.0, true), (0x38bdf8, 0x818cf8));
+        assert_eq!(mem_gradient(40.0, false), (0x5eead4, 0x93c5fd));
+        assert_eq!(mem_gradient(85.0, true), (0xfbbf24, 0xf97316));
+        assert_eq!(mem_gradient(95.0, false), (0xfb923c, 0xf43f5e));
     }
 
     #[test]
@@ -326,8 +622,8 @@ mod tests {
     }
 
     #[test]
-    fn paints_the_dials_at_every_scale() {
-        let hot = Part { usage: Some(100.0), temp: Some(95.0), watts: Some(40.0) };
+    fn paints_side_dock_at_every_scale() {
+        let hot = Part { usage: Some(100.0), temp: Some(95.0), watts: Some(43.0) };
         let reading = Reading { cpu: hot, ..Default::default() };
         for dpi in [96, 192] {
             let scale = dpi as i32 / 96;
@@ -336,10 +632,11 @@ mod tests {
                 shown = true;
                 let rgb = |x, y| rgb(dc, x * scale, y * scale);
                 assert_eq!((size.cx, size.cy), (WIDTH * scale, HEIGHT * scale));
-                assert_eq!(rgb(2, 2), 0, "outside the dials is transparent");
-                assert_eq!(rgb(278, 26), 0x14181b, "panel between the dials");
-                assert_eq!(rgb(106, 25), 0xe93a2e, "top tick of a hot, fully used CPU");
-                assert_eq!(rgb(450, 25), 0x3a4349, "the RTX dial has no data, so its ticks stay dark");
+                assert_eq!(rgb(0, 0), 0, "outer corner outside shadow is transparent");
+                let expected_hot = mix(0, 0xf03848, CARD_ALPHA);
+                assert_eq!(rgb(21, 78), expected_hot, "CPU thermal accent spine lights up crimson when hot");
+                let expected_track = mix(0, TRACK, CARD_ALPHA);
+                assert_eq!(rgb(120, 205), expected_track, "idle RTX usage bar stays dark");
                 Ok(())
             };
             paint(dpi, &reading, HTNOWHERE, show).unwrap();
@@ -349,8 +646,8 @@ mod tests {
 
     #[test]
     fn the_mouse_finds_the_buttons_and_drags_by_the_rest() {
-        assert_eq!([hit(309.0, 31.0), hit(334.0, 31.0)], [HTMINBUTTON, HTCLOSE]);
-        assert_eq!([hit(296.0, 31.0), hit(348.0, 31.0), hit(334.0, 42.0)], [HTCAPTION; 3]);
+        assert_eq!([hit(OX + 170.0, OY + 18.0), hit(OX + 196.0, OY + 18.0)], [HTMINBUTTON, HTCLOSE]);
+        assert_eq!([hit(OX + 150.0, OY + 18.0), hit(OX + 215.0, OY + 18.0), hit(OX + 196.0, OY + 35.0)], [HTCAPTION; 3]);
     }
 
     #[test]
@@ -358,31 +655,39 @@ mod tests {
         let looks = |mouse| {
             let mut colors = [0; 4];
             let show = |dc, _| {
-                colors = [(309, 31), (300, 25), (334, 31), (325, 25)].map(|(x, y)| rgb(dc, x, y)); // middle and corner of each
+                colors = [(177, 23), (170, 18), (203, 23), (196, 18)].map(|(x, y)| rgb(dc, x, y));
                 Ok(())
             };
             paint(96, &Reading::default(), mouse, show).unwrap();
             colors
         };
-        assert_eq!(looks(HTNOWHERE), [PANEL; 4]);
-        assert_eq!(looks(HTCAPTION), [MUTED, PANEL, MUTED, PANEL]);
-        assert_eq!(looks(HTMINBUTTON), [INK, UNLIT, MUTED, PANEL]);
-        assert_eq!(looks(HTCLOSE), [MUTED, PANEL, INK, RED]);
+        let idle = looks(HTNOWHERE);
+        let hover_card = looks(HTCAPTION);
+        let hover_min = looks(HTMINBUTTON);
+        let hover_close = looks(HTCLOSE);
+        assert_ne!(hover_card[0], idle[0], "minimize glyph appears on hover");
+        assert_eq!(hover_min[0], mix(0, WHITE, CARD_ALPHA));
+        assert_eq!(hover_min[1], mix(0, BTN_HOVER, CARD_ALPHA));
+        assert_eq!(hover_close[2], mix(0, WHITE, CARD_ALPHA));
+        assert_eq!(hover_close[3], mix(0, RED, CARD_ALPHA));
     }
 
     #[test]
-    fn the_buttons_leave_the_text_below_them_alone() {
-        let reading = Reading { vram: Some(Memory { used: 6.9, total: 8.0 }), ..Default::default() };
-        let text = |mouse| {
+    fn the_buttons_leave_the_cpu_card_below_them_alone() {
+        let reading = Reading {
+            cpu: Part { usage: Some(50.0), temp: Some(81.0), watts: Some(43.0) },
+            ..Default::default()
+        };
+        let card_top = |mouse| {
             let mut pixels = Vec::new();
             let show = |dc, _| {
-                pixels = (41..56).flat_map(|y| (215..341).map(move |x| rgb(dc, x, y))).collect();
+                pixels = (42..68).flat_map(|y| (20..218).map(move |x| rgb(dc, x, y))).collect();
                 Ok(())
             };
             paint(96, &reading, mouse, show).unwrap();
             pixels
         };
-        assert!(text(HTMINBUTTON) == text(HTNOWHERE) && text(HTCLOSE) == text(HTNOWHERE));
+        assert!(card_top(HTMINBUTTON) == card_top(HTNOWHERE) && card_top(HTCLOSE) == card_top(HTNOWHERE));
     }
 
     #[test]
@@ -391,11 +696,112 @@ mod tests {
             for size in [16, 24, 32, 48, 64, 256] {
                 let logo = unsafe { LoadImageW(Some(GetModuleHandleW(None)?.into()), crate::LOGO, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) }?;
                 unsafe { DrawIconEx(dc, 0, 0, HICON(logo.0), size, size, 0, None, DI_NORMAL) }?;
-                // outside the dial, over the corner of the widget that stays black; the middle of the chip; the chip
-                assert_eq!([rgb(dc, 0, 0), rgb(dc, size / 2, size / 2), rgb(dc, size * 13 / 32, size / 2)], [0, PANEL, INK], "{size}");
+                let _ = unsafe { DestroyIcon(HICON(logo.0)) };
+                assert_eq!([rgb(dc, 0, 0), rgb(dc, size / 2, size / 2), rgb(dc, size * 13 / 32, size / 2)], [0, 0x14181b, 0xf4f7f8], "{size}");
             }
             Ok(())
         };
         paint(192, &Reading::default(), HTNOWHERE, show).unwrap();
+    }
+
+    #[test]
+    fn premultiplied_alpha_and_transparent_outer_edges_hold_across_all_dpis() {
+        let reading = Reading {
+            cpu: Part { usage: Some(94.0), temp: Some(93.0), watts: Some(68.0) },
+            gpu: Part { usage: Some(99.0), temp: Some(86.0), watts: Some(115.0) },
+            igpu: Part { usage: Some(42.0), temp: Some(76.0), watts: Some(15.0) },
+            vram: Some(Memory { used: 7.7, total: 8.0 }),
+            ram: Some(Memory { used: 28.4, total: 31.0 }),
+        };
+        for dpi in [96u32, 120, 144, 168, 192, 240] {
+            for mouse in [HTNOWHERE, HTCAPTION, HTMINBUTTON, HTCLOSE] {
+                let size = SIZE { cx: WIDTH * dpi as i32 / 96, cy: HEIGHT * dpi as i32 / 96 };
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: size.cx,
+                        biHeight: -size.cy,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                unsafe {
+                    let mut bits = null_mut();
+                    let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                    let dc = CreateCompatibleDC(None);
+                    let previous = SelectObject(dc, bitmap.into());
+                    Canvas { dc, bits: bits.cast(), size, scale: dpi as f32 / 96.0 }.draw(&reading, mouse);
+                    let slice = std::slice::from_raw_parts(bits as *const u32, (size.cx * size.cy) as usize);
+                    let (w, h) = (size.cx as usize, size.cy as usize);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let px = slice[y * w + x];
+                            let (a, r, g, b) = (px >> 24, px >> 16 & 0xff, px >> 8 & 0xff, px & 0xff);
+                            assert!(r <= a && g <= a && b <= a, "premultiplied invariant violated at dpi={dpi} ({x},{y}): {px:#010x}");
+                            if x == 0 || x == w - 1 || y == 0 || y == h - 1 {
+                                assert_eq!(a, 0, "outer edge shadow clipped at dpi={dpi} ({x},{y}): alpha={a}");
+                            }
+                        }
+                    }
+                    SelectObject(dc, previous);
+                    let _ = DeleteDC(dc);
+                    let _ = DeleteObject(bitmap.into());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn survives_nan_infinity_zero_total_and_extreme_readings() {
+        let nasty = [
+            Reading {
+                cpu: Part { usage: Some(f32::NAN), temp: Some(f32::NAN), watts: Some(f32::INFINITY) },
+                gpu: Part { usage: Some(-12.0), temp: Some(-5.0), watts: Some(-1.0) },
+                igpu: Part { usage: Some(250.0), temp: Some(f32::NEG_INFINITY), watts: Some(f32::NAN) },
+                vram: Some(Memory { used: 0.0, total: 0.0 }),
+                ram: Some(Memory { used: f32::NAN, total: 31.0 }),
+            },
+            Reading {
+                cpu: Part { usage: Some(100.0), temp: Some(105.0), watts: Some(250.0) },
+                gpu: Part { usage: Some(100.0), temp: Some(102.0), watts: Some(450.0) },
+                igpu: Part { usage: Some(100.0), temp: Some(99.0), watts: Some(35.0) },
+                vram: Some(Memory { used: 24.0, total: 24.0 }),
+                ram: Some(Memory { used: 127.9, total: 128.0 }),
+            },
+        ];
+        for r in &nasty {
+            paint(96, r, HTCLOSE, |_, size| {
+                assert_eq!((size.cx, size.cy), (WIDTH, HEIGHT));
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(heat(f32::NAN), 0x67e8f9);
+    }
+
+    #[test]
+    fn repeated_paints_leak_zero_gdi_objects() {
+        use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
+        let reading = Reading {
+            cpu: Part { usage: Some(50.0), temp: Some(81.0), watts: Some(43.0) },
+            gpu: Part { usage: Some(96.0), temp: Some(75.0), watts: Some(101.0) },
+            igpu: Part { usage: Some(12.0), temp: Some(58.0), watts: Some(7.0) },
+            vram: Some(Memory { used: 6.9, total: 8.0 }),
+            ram: Some(Memory { used: 19.4, total: 31.0 }),
+        };
+        // Warm up once so GDI lazy caches initialize before taking baseline
+        paint(192, &reading, HTCLOSE, |_, _| Ok(())).unwrap();
+        let before = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        for i in 0..300 {
+            let dpi = if i % 2 == 0 { 96 } else { 192 };
+            let mouse = [HTNOWHERE, HTCAPTION, HTMINBUTTON, HTCLOSE][i % 4];
+            paint(dpi, &reading, mouse, |_, _| Ok(())).unwrap();
+        }
+        let after = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        println!("GDI objects: before={before}, after={after} (300 frames)");
+        // Each paint creates ~20 GDI objects (6,000 total); allow tiny variance only if other tests run concurrently.
+        assert!(after.saturating_sub(before) < 10, "GDI handle count grew from {before} to {after}");
     }
 }

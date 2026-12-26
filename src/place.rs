@@ -103,7 +103,7 @@ mod tests {
 
     #[test]
     fn starts_in_the_bottom_right_corner_of_the_second_screen() {
-        assert_eq!(choose(None, &[laptop(), second()]), (3900, 796));
+        assert_eq!(choose(None, &[laptop(), second()]), (4218, 646));
     }
 
     #[test]
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn moves_to_the_laptop_while_the_second_screen_is_off() {
-        assert_eq!(choose(Some((2600, 40)), &[laptop()]), (1400, 1032)); // twice the size there, at 200 %
+        assert_eq!(choose(Some((2600, 40)), &[laptop()]), (2036, 732)); // twice the size there, at 200 %
     }
 
     #[test]
