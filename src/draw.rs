@@ -1,4 +1,4 @@
-use std::{f32::consts::FRAC_1_SQRT_2, ops::Range, ptr::null_mut, slice::from_raw_parts_mut};
+use std::{cell::Cell, f32::consts::FRAC_1_SQRT_2, ops::Range, ptr::null_mut, slice::from_raw_parts_mut};
 
 use windows::{
     Win32::{
@@ -22,6 +22,12 @@ const CH: f32 = 346.0;
 const CR: f32 = 20.0;
 
 const CARD_ALPHA: f32 = 0.96;
+
+/// Left and top of the two lower cards, and the rows of text in the first
+const MEMORY_CARD: (f32, f32) = (OX + 12.0, OY + 220.0);
+const VRAM_ROW: f32 = 18.5;
+const RAM_ROW: f32 = 46.0;
+const IGPU_CARD: (f32, f32) = (OX + 12.0, OY + 292.0);
 
 const BG_TOP: u32 = 0x121821;
 const BG_BOTTOM: u32 = 0x0b0f15;
@@ -65,46 +71,74 @@ pub fn hit(x: f32, y: f32) -> u32 {
 
 /// Draws the widget into a bitmap with transparency and passes it to `show`. `mouse` is what the mouse is on, see `hit`.
 pub fn paint(dpi: u32, reading: &Reading, mouse: u32, show: impl FnOnce(HDC, SIZE) -> Result<()>) -> Result<()> {
-    let size = SIZE { cx: WIDTH * dpi as i32 / 96, cy: HEIGHT * dpi as i32 / 96 };
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size.cx,
-            biHeight: -size.cy, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
+    // Taken out while in use, because `show` may make Windows ask for another size, which paints again.
+    thread_local!(static KEPT: Cell<Option<Canvas>> = const { Cell::new(None) });
+    let mut canvas = match KEPT.take() {
+        Some(canvas) if canvas.dpi == dpi => canvas,
+        _ => Canvas::new(dpi)?,
     };
-    unsafe {
-        let mut bits = null_mut();
-        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        let dc = CreateCompatibleDC(None);
-        let previous = SelectObject(dc, bitmap.into());
-        Canvas { dc, bits: bits.cast(), size, scale: dpi as f32 / 96.0 }.draw(reading, mouse);
-        let result = show(dc, size);
-        SelectObject(dc, previous);
-        let _ = DeleteDC(dc);
-        let _ = DeleteObject(bitmap.into());
-        result
-    }
+    canvas.draw(reading, mouse);
+    let result = show(canvas.dc, canvas.size);
+    KEPT.set(Some(canvas));
+    result
 }
 
 /// A 0xAARRGGBB bitmap that GDI writes the text into. Everything else is drawn here, pixel by pixel, because Direct2D
 /// would cost 5 MB and a dozen threads.
 struct Canvas {
     dc: HDC,
+    bitmap: HBITMAP,
     bits: *mut u32,
     size: SIZE,
+    dpi: u32,
     scale: f32,
+    /// What never changes: everything behind the numbers
+    still: Vec<u32>,
+    /// Kept from one second to the next, because making a font takes longer than writing with it
+    fonts: Vec<(Font, HFONT)>,
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.bitmap.into());
+            for (_, font) in &self.fonts {
+                let _ = DeleteObject((*font).into());
+            }
+        }
+    }
 }
 
 impl Canvas {
-    fn draw(&mut self, reading: &Reading, mouse: u32) {
-        let Reading { cpu, gpu, igpu, vram, ram } = reading;
-        unsafe { SetBkMode(self.dc, TRANSPARENT) };
+    fn new(dpi: u32) -> Result<Self> {
+        let size = SIZE { cx: WIDTH * dpi as i32 / 96, cy: HEIGHT * dpi as i32 / 96 };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.cx,
+                biHeight: -size.cy, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let dc = CreateCompatibleDC(None);
+            SelectObject(dc, bitmap.into());
+            SetBkMode(dc, TRANSPARENT);
+            let mut canvas = Self { dc, bitmap, bits: bits.cast(), size, dpi, scale: dpi as f32 / 96.0, still: Vec::new(), fonts: Vec::new() };
+            canvas.draw_still();
+            let _ = GdiFlush();
+            canvas.still = canvas.pixels().to_vec();
+            Ok(canvas)
+        }
+    }
 
+    fn draw_still(&mut self) {
         // Base vertical obsidian gradient across the bitmap
         self.fill_background();
 
@@ -115,18 +149,39 @@ impl Canvas {
             |px, py| (rounded_rect(px - OX, py - OY, CW, CH, CR) + 0.6).abs() - 0.65,
         );
 
-        // Header bar: chip icon + HARDWARE label + optional hover buttons
-        self.header(mouse);
+        // Header bar: chip icon + HARDWARE label
+        self.header();
+
+        // Memory card: VRAM + RAM
+        let (x, y) = MEMORY_CARD;
+        self.tile_box(x, y, 198.0, 64.0, 12.0, TILE_SUB);
+        for (offset_y, label) in [(VRAM_ROW, "VRAM"), (RAM_ROW, "RAM")] {
+            self.text(label, x + 12.0, y + offset_y, LABEL_FONT, TA_LEFT, MUTED);
+            self.track(x + 12.0, y + offset_y + 6.0, 174.0, 4.5);
+        }
+
+        // Compact iGPU card
+        let (x, y) = IGPU_CARD;
+        self.tile_box(x, y, 198.0, 42.0, 11.0, TILE_SUB);
+        self.text("iGPU", x + 21.0, y + 19.5, LABEL_FONT, TA_LEFT, MUTED);
+        self.track(x + 12.0, y + 29.0, 174.0, 4.0);
+    }
+
+    fn draw(&mut self, reading: &Reading, mouse: u32) {
+        let Reading { cpu, gpu, igpu, vram, ram } = reading;
+        unsafe { self.bits.copy_from_nonoverlapping(self.still.as_ptr(), self.still.len()) };
+
+        if mouse != HTNOWHERE {
+            self.buttons(mouse);
+        }
 
         // Hero cards: CPU & RTX 5060
         self.hero_card(36.0, "CPU", cpu);
         self.hero_card(128.0, "RTX 5060", gpu);
 
-        // Memory card: VRAM + RAM
-        self.memory_card(*vram, *ram);
-
-        // Compact iGPU card
-        self.igpu_card(igpu);
+        self.memory_row(VRAM_ROW, *vram, true);
+        self.memory_row(RAM_ROW, *ram, false);
+        self.igpu_values(igpu);
 
         // Cut out outer silhouette with smooth anti-aliased drop shadow & smoked-glass alpha
         self.cut_out_with_shadow();
@@ -142,7 +197,7 @@ impl Canvas {
         }
     }
 
-    fn header(&mut self, mouse: u32) {
+    fn header(&mut self) {
         // Minimal chip icon at local (16..26, 13..23)
         let (ix, iy) = (OX + 16.0, OY + 13.0);
         self.fill(
@@ -157,10 +212,6 @@ impl Canvas {
         );
 
         self.text("HARDWARE", OX + 33.0, OY + 22.0, HEADER_FONT, TA_LEFT, DIM);
-
-        if mouse != HTNOWHERE {
-            self.buttons(mouse);
-        }
     }
 
     fn hero_card(&mut self, ly: f32, name: &str, part: &Part) {
@@ -240,37 +291,31 @@ impl Canvas {
 
         // Sleek horizontal gradient usage bar (171 × 5)
         let start = mix(TILE_HERO, color, 0.55);
+        self.track(x + 14.0, y + 69.0, 171.0, 5.0);
         self.gradient_bar(x + 14.0, y + 69.0, 171.0, 5.0, usage.unwrap_or(0.0), start, color);
     }
 
-    fn memory_card(&mut self, vram: Option<Memory>, ram: Option<Memory>) {
-        let (x, y, w, h, r) = (OX + 12.0, OY + 220.0, 198.0, 64.0, 12.0);
-        self.tile_box(x, y, w, h, r, TILE_SUB);
-
-        for (offset_y, label, memory, is_vram) in [(18.5, "VRAM", vram, true), (46.0, "RAM", ram, false)] {
-            let valid = memory.filter(|m| m.used.is_finite() && m.total.is_finite() && m.total > 0.0);
-            let pct = valid.map_or(0.0, |m| (100.0 * m.used / m.total).clamp(0.0, 100.0));
-            let (from, to) = mem_gradient(pct, is_vram);
-            self.text(label, x + 12.0, y + offset_y, LABEL_FONT, TA_LEFT, MUTED);
-            self.text(&valid.map_or(MISSING.into(), gigabytes), x + 186.0, y + offset_y, VALUE_FONT, TA_RIGHT, INK);
-            self.gradient_bar(x + 12.0, y + offset_y + 6.0, 174.0, 4.5, pct, from, to);
-        }
+    fn memory_row(&mut self, offset_y: f32, memory: Option<Memory>, is_vram: bool) {
+        let (x, y) = MEMORY_CARD;
+        let valid = memory.filter(|m| m.used.is_finite() && m.total.is_finite() && m.total > 0.0);
+        let pct = valid.map_or(0.0, |m| (100.0 * m.used / m.total).clamp(0.0, 100.0));
+        let (from, to) = mem_gradient(pct, is_vram);
+        self.text(&valid.map_or(MISSING.into(), gigabytes), x + 186.0, y + offset_y, VALUE_FONT, TA_RIGHT, INK);
+        self.gradient_bar(x + 12.0, y + offset_y + 6.0, 174.0, 4.5, pct, from, to);
     }
 
-    fn igpu_card(&mut self, igpu: &Part) {
-        let (x, y, w, h, r) = (OX + 12.0, OY + 292.0, 198.0, 42.0, 11.0);
+    fn igpu_values(&mut self, igpu: &Part) {
+        let (x, y) = IGPU_CARD;
         let temp = finite(igpu.temp);
         let usage = finite(igpu.usage);
         let watts = finite(igpu.watts);
         let color = temp.map_or(INK, heat);
-        self.tile_box(x, y, w, h, r, TILE_SUB);
 
         // Thermal live dot
         let (dx, dy) = (x + 13.0, y + 15.5);
         self.fill([dx - 4.0, dy - 4.0, dx + 4.0, dy + 4.0], |_| color, |px, py| length(px - dx, py - dy) - 2.8);
 
-        // Left: iGPU + %
-        self.text("iGPU", x + 21.0, y + 19.5, LABEL_FONT, TA_LEFT, MUTED);
+        // Left: %, after the label
         self.text(&whole(usage, "%"), x + 53.0, y + 19.5, VALUE_FONT, TA_LEFT, color);
 
         // Right: temp° ~wattsW
@@ -297,12 +342,14 @@ impl Canvas {
         );
     }
 
+    /// The dark background of a bar
+    fn track(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.fill([x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0], |_| TRACK, |px, py| rounded_rect(px - x, py - y, w, h, h / 2.0));
+    }
+
+    /// The lit part of a bar, with a horizontal gradient
     fn gradient_bar(&mut self, x: f32, y: f32, w: f32, h: f32, percent: f32, from: u32, to: u32) {
         let r = h / 2.0;
-        // Background track
-        self.fill([x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0], |_| TRACK, |px, py| rounded_rect(px - x, py - y, w, h, r));
-
-        // Active fill with horizontal gradient
         let pct = if percent.is_finite() { percent.clamp(0.0, 100.0) } else { 0.0 };
         let fill_w = (w * pct / 100.0).max(if pct > 0.0 { h } else { 0.0 });
         if fill_w > 0.0 {
@@ -342,40 +389,40 @@ impl Canvas {
         }
     }
 
-    fn create_font(&self, (size, face): Font) -> HFONT {
-        let height = -(size * self.scale).round() as i32;
-        unsafe {
-            CreateFontW(
-                height, 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, face,
-            )
+    fn font(&mut self, spec: Font) -> HFONT {
+        if let Some(&(_, font)) = self.fonts.iter().find(|(kept, _)| *kept == spec) {
+            return font;
         }
+        let height = -(spec.0 * self.scale).round() as i32;
+        let font = unsafe {
+            CreateFontW(
+                height, 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, spec.1,
+            )
+        };
+        self.fonts.push((spec, font));
+        font
     }
 
-    fn measure(&self, text: &str, font_spec: Font) -> f32 {
+    fn measure(&mut self, text: &str, font_spec: Font) -> f32 {
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let mut sz = SIZE::default();
         unsafe {
-            let font = self.create_font(font_spec);
-            let previous = SelectObject(self.dc, font.into());
+            SelectObject(self.dc, self.font(font_spec).into());
             let _ = GetTextExtentPoint32W(self.dc, &utf16, &mut sz);
-            SelectObject(self.dc, previous);
-            let _ = DeleteObject(font.into());
         }
         sz.cx as f32 / self.scale
     }
 
     /// `align` says where `x` is on the text: at its left, its centre or its right.
-    fn text(&self, text: &str, x: f32, baseline: f32, font_spec: Font, align: TEXT_ALIGN_OPTIONS, color: u32) {
+    fn text(&mut self, text: &str, x: f32, baseline: f32, font_spec: Font, align: TEXT_ALIGN_OPTIONS, color: u32) {
         let utf16: Vec<u16> = text.encode_utf16().collect();
-        let px = |length: f32| (length * self.scale).round() as i32;
+        let scale = self.scale;
+        let px = |length: f32| (length * scale).round() as i32;
         unsafe {
-            let font = self.create_font(font_spec);
-            let previous = SelectObject(self.dc, font.into());
+            SelectObject(self.dc, self.font(font_spec).into());
             SetTextColor(self.dc, COLORREF(color.swap_bytes() >> 8)); // GDI wants BGR
             SetTextAlign(self.dc, align | TA_BASELINE);
             let _ = TextOutW(self.dc, px(x), px(baseline), &utf16);
-            SelectObject(self.dc, previous);
-            let _ = DeleteObject(font.into());
         }
     }
 
@@ -389,7 +436,9 @@ impl Canvas {
         for row in y0..y1 {
             let color = color((row as f32 + 0.5) / self.scale);
             self.cover(row, x0..x1, &distance, |pixels, coverage| {
-                if coverage > 0.0 {
+                if coverage == 1.0 {
+                    pixels.fill(color);
+                } else if coverage > 0.0 {
                     pixels.iter_mut().for_each(|pixel| *pixel = mix(*pixel, color, coverage));
                 }
             });
@@ -429,15 +478,18 @@ impl Canvas {
             let base = row * w;
             let in_mid_y = py >= OY + CR && py <= OY + CH - CR;
             let in_inner_y = py >= OY + 1.0 && py <= OY + CH - 1.0;
-            for col in 0..w {
+            // Fast path: pixels strictly inside the rounded rect's two inner axis-aligned rectangles need no SDF sqrt.
+            let inside = |col: &usize| {
+                let px = (*col as f32 + 0.5) / scale;
+                (in_mid_y && px >= OX + 1.0 && px <= OX + CW - 1.0) || (in_inner_y && px >= OX + CR && px <= OX + CW - CR)
+            };
+            let start = (0..w).find(inside).unwrap_or(w);
+            let end = (start..w).rfind(inside).map_or(start, |last| last + 1);
+            for pixel in &mut pixels[base + start..base + end] {
+                *pixel = premul(*pixel, card_alpha_u32) | (card_alpha_u32 << 24);
+            }
+            for col in (0..start).chain(end..w) {
                 let px = (col as f32 + 0.5) / scale;
-                // Fast path: pixels strictly inside the rounded rect's two inner axis-aligned rectangles need no SDF sqrt.
-                if (in_mid_y && px >= OX + 1.0 && px <= OX + CW - 1.0)
-                    || (in_inner_y && px >= OX + CR && px <= OX + CW - CR)
-                {
-                    pixels[base + col] = premul(pixels[base + col], card_alpha_u32) | (card_alpha_u32 << 24);
-                    continue;
-                }
                 let d = rounded_rect(px - OX, py - OY, CW, CH, CR);
                 let cov = (0.5 - d * scale).clamp(0.0, 1.0);
                 if cov == 1.0 {
@@ -715,39 +767,19 @@ mod tests {
         };
         for dpi in [96u32, 120, 144, 168, 192, 240] {
             for mouse in [HTNOWHERE, HTCAPTION, HTMINBUTTON, HTCLOSE] {
-                let size = SIZE { cx: WIDTH * dpi as i32 / 96, cy: HEIGHT * dpi as i32 / 96 };
-                let info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: size.cx,
-                        biHeight: -size.cy,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                unsafe {
-                    let mut bits = null_mut();
-                    let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-                    let dc = CreateCompatibleDC(None);
-                    let previous = SelectObject(dc, bitmap.into());
-                    Canvas { dc, bits: bits.cast(), size, scale: dpi as f32 / 96.0 }.draw(&reading, mouse);
-                    let slice = std::slice::from_raw_parts(bits as *const u32, (size.cx * size.cy) as usize);
-                    let (w, h) = (size.cx as usize, size.cy as usize);
-                    for y in 0..h {
-                        for x in 0..w {
-                            let px = slice[y * w + x];
-                            let (a, r, g, b) = (px >> 24, px >> 16 & 0xff, px >> 8 & 0xff, px & 0xff);
-                            assert!(r <= a && g <= a && b <= a, "premultiplied invariant violated at dpi={dpi} ({x},{y}): {px:#010x}");
-                            if x == 0 || x == w - 1 || y == 0 || y == h - 1 {
-                                assert_eq!(a, 0, "outer edge shadow clipped at dpi={dpi} ({x},{y}): alpha={a}");
-                            }
+                let mut canvas = Canvas::new(dpi).unwrap();
+                canvas.draw(&reading, mouse);
+                let (w, h) = (canvas.size.cx as usize, canvas.size.cy as usize);
+                let slice = canvas.pixels();
+                for y in 0..h {
+                    for x in 0..w {
+                        let px = slice[y * w + x];
+                        let (a, r, g, b) = (px >> 24, px >> 16 & 0xff, px >> 8 & 0xff, px & 0xff);
+                        assert!(r <= a && g <= a && b <= a, "premultiplied invariant violated at dpi={dpi} ({x},{y}): {px:#010x}");
+                        if x == 0 || x == w - 1 || y == 0 || y == h - 1 {
+                            assert_eq!(a, 0, "outer edge shadow clipped at dpi={dpi} ({x},{y}): alpha={a}");
                         }
                     }
-                    SelectObject(dc, previous);
-                    let _ = DeleteDC(dc);
-                    let _ = DeleteObject(bitmap.into());
                 }
             }
         }
@@ -801,7 +833,7 @@ mod tests {
         }
         let after = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
         println!("GDI objects: before={before}, after={after} (300 frames)");
-        // Each paint creates ~20 GDI objects (6,000 total); allow tiny variance only if other tests run concurrently.
-        assert!(after.saturating_sub(before) < 10, "GDI handle count grew from {before} to {after}");
+        // Each change of dpi makes 11 GDI objects (3,300 total); other tests running now may hold as many each.
+        assert!(after.saturating_sub(before) < 100, "GDI handle count grew from {before} to {after}");
     }
 }
