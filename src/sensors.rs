@@ -15,12 +15,16 @@ use windows::{
         System::{
             IO::DeviceIoControl,
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Performance::{
+                PERF_COUNTER_DATA, PERF_COUNTER_HEADER, PERF_COUNTER_IDENTIFIER, PERF_DATA_HEADER, PERF_SINGLE_COUNTER, PerfAddCounters,
+                PerfCloseQueryHandle, PerfOpenQueryHandle, PerfQueryCounterData,
+            },
             Power::{GUID_DEVICE_ENERGY_METER, IOCTL_EMI_GET_MEASUREMENT, IOCTL_EMI_GET_METADATA},
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::{GetCurrentProcess, GetSystemTimes, SetProcessWorkingSetSize},
         },
     },
-    core::{PCSTR, PCWSTR, s, w},
+    core::{GUID, PCSTR, PCWSTR, s, w},
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -49,6 +53,7 @@ pub struct Reading {
 #[derive(Default)]
 pub struct Sensors {
     cpu_times: (u64, u64),
+    thermometer: Option<Thermometer>,
     nvidia: Option<Nvidia>,
     amd: Option<Amd>,
     energy: Option<Energy>,
@@ -66,20 +71,19 @@ impl Sensors {
         if power.is_none() {
             self.energy = Energy::open(); // tells the power from its second sample on
         }
-        let watts = power.map(|(chip, cores)| split_watts(chip, cores, igpu_usage.unwrap_or(0.0)));
         let nvidia = read_or_reopen(&mut self.nvidia, Nvidia::open, Nvidia::read);
 
         Reading {
             cpu: Part {
                 usage: Some(cpu_usage),
-                temp: amd.and_then(|a| a.cpu_temp),
-                watts: watts.map(|w| w.0),
+                temp: read_or_reopen(&mut self.thermometer, Thermometer::open, Thermometer::read),
+                watts: power.map(|(chip, _)| chip), // with the iGPU, like the "package power" of other programs
             },
             gpu: nvidia.map(|n| n.0).unwrap_or_default(),
             igpu: Part {
                 usage: igpu_usage,
                 temp: amd.and_then(|a| a.igpu_temp),
-                watts: igpu_usage.and(watts).map(|w| w.1),
+                watts: power.zip(igpu_usage).map(|((chip, cores), usage)| igpu_watts(chip, cores, usage)),
             },
             vram: nvidia.and_then(|n| n.1),
             ram: ram(),
@@ -122,16 +126,74 @@ fn ram() -> Option<Memory> {
     Some(Memory { used: gib(status.ullTotalPhys - status.ullAvailPhys), total: gib(status.ullTotalPhys) })
 }
 
-/// (CPU, iGPU) watts. The chip has no meter for its iGPU, only for itself and for each core. What the cores leave
-/// also feeds the rest of the chip, so the iGPU gets the part it is busy for. That is within 3 W of the real value.
-fn split_watts(chip: f32, cores: f32, igpu_usage: f32) -> (f32, f32) {
-    let igpu = (chip - cores).max(0.0) * igpu_usage / 100.0;
-    (chip - igpu, igpu)
+/// The chip has no meter for its iGPU, only for itself and for each core. What the cores leave also feeds the rest of
+/// the chip, so the iGPU gets the part it is busy for. That is within 3 W of the real value.
+fn igpu_watts(chip: f32, cores: f32, igpu_usage: f32) -> f32 {
+    (chip - cores).max(0.0) * igpu_usage / 100.0
 }
 
 /// Average power between two samples of (energy in pWh, time in 100 ns)
 fn watts(before: (u64, u64), after: (u64, u64)) -> f32 {
     ((after.0 - before.0) as f64 / (after.1 - before.1).max(1) as f64 * 0.036) as f32
+}
+
+/// Windows' sensor for the CPU temperature. It goes along with what other programs show as Tctl/Tdie, while the one of
+/// AMD's library jumps and is about 9 °C lower.
+struct Thermometer(HANDLE);
+
+/// Asks for one counter of one thermal zone.
+#[repr(C)]
+struct ZoneQuestion {
+    counter: PERF_COUNTER_IDENTIFIER,
+    zone: [u16; 12], // its name, filled up to a multiple of 8 bytes
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ZoneAnswer {
+    header: PERF_DATA_HEADER,
+    counter: PERF_COUNTER_HEADER,
+    data: PERF_COUNTER_DATA,
+    value: [u32; 2], // in 0.1 K, and a filler
+}
+
+impl Thermometer {
+    fn open() -> Option<Self> {
+        let mut question = ZoneQuestion {
+            counter: PERF_COUNTER_IDENTIFIER {
+                CounterSetGuid: GUID::from_u128(0x52bc5412_dac2_449c_8bc2_96443888fe6b), // "Thermal Zone Information"
+                Size: size_of::<ZoneQuestion>() as u32,
+                CounterId: 3, // "High Precision Temperature"
+                InstanceId: u32::MAX, // the name is enough
+                ..Default::default()
+            },
+            zone: [0; 12],
+        };
+        for (place, letter) in question.zone.iter_mut().zip(r"\_TZ.TZ01".encode_utf16()) {
+            *place = letter;
+        }
+        let mut query = HANDLE::default();
+        unsafe {
+            if PerfOpenQueryHandle(None, &mut query) != 0 {
+                return None;
+            }
+            let thermometer = Self(query);
+            PerfAddCounters(query, (&raw mut question).cast(), question.counter.Size);
+            (question.counter.Status == 0).then_some(thermometer)
+        }
+    }
+
+    fn read(&self) -> Option<f32> {
+        let (mut answer, mut written) = (ZoneAnswer::default(), 0);
+        unsafe { PerfQueryCounterData(self.0, Some((&raw mut answer).cast()), size_of_val(&answer) as u32, &mut written) };
+        (answer.counter.dwType == PERF_SINGLE_COUNTER).then(|| answer.value[0] as f32 / 10.0 - 273.15)
+    }
+}
+
+impl Drop for Thermometer {
+    fn drop(&mut self) {
+        unsafe { PerfCloseQueryHandle(self.0) };
+    }
 }
 
 /// Windows' energy meters: a device for each CPU core, one of which also meters the whole chip
@@ -304,7 +366,7 @@ impl Drop for Nvidia {
     }
 }
 
-/// AMD's display driver library (ADL), which also knows the CPU temperature because both share one chip
+/// AMD's display driver library (ADL)
 struct Amd {
     library: Library,
     context: *mut c_void,
@@ -316,7 +378,6 @@ struct Amd {
 struct AmdReading {
     igpu_usage: Option<f32>,
     igpu_temp: Option<f32>,
-    cpu_temp: Option<f32>,
 }
 
 type AdlMalloc = extern "system" fn(i32) -> *mut c_void;
@@ -376,7 +437,6 @@ impl Amd {
         Some(AmdReading {
             igpu_usage: sensor(19), // ADL_PMLOG_INFO_ACTIVITY_GFX
             igpu_temp: sensor(28),  // ADL_PMLOG_TEMPERATURE_GFX
-            cpu_temp: sensor(32),   // ADL_PMLOG_TEMPERATURE_CPU
         })
     }
 }
@@ -414,19 +474,19 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_igpu_leaves_the_whole_chip_to_the_cpu() {
-        assert_eq!(split_watts(16.0, 10.0, 0.0), (16.0, 0.0));
+    fn an_idle_igpu_takes_no_watts() {
+        assert_eq!(igpu_watts(16.0, 10.0, 0.0), 0.0);
     }
 
     #[test]
     fn a_busy_igpu_gets_its_share_of_what_the_cores_leave() {
-        assert_eq!(split_watts(50.0, 10.0, 100.0), (10.0, 40.0));
-        assert_eq!(split_watts(30.0, 10.0, 50.0), (20.0, 10.0));
+        assert_eq!(igpu_watts(50.0, 10.0, 100.0), 40.0);
+        assert_eq!(igpu_watts(30.0, 10.0, 50.0), 10.0);
     }
 
     #[test]
     fn igpu_watts_never_go_negative() {
-        assert_eq!(split_watts(32.7, 33.4, 50.0), (32.7, 0.0));
+        assert_eq!(igpu_watts(32.7, 33.4, 50.0), 0.0);
     }
 
     #[test]

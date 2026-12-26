@@ -30,12 +30,12 @@ Liếc sang màn phụ là biết CPU, RTX 5060, iGPU và RAM đang dùng bao nh
 
 | | Mức dùng | Nhiệt độ | Watt |
 |---|---|---|---|
-| CPU | Windows | driver AMD (ADL) | đồng hồ điện của Windows (EMI): cả chip trừ phần iGPU |
+| CPU | Windows | cảm biến nhiệt của Windows, đi cùng số Tctl/Tdie của các phần mềm khác | đồng hồ điện của Windows (EMI): cả chip, gồm cả iGPU |
 | RTX 5060, VRAM | driver NVIDIA (NVML) | NVML | NVML |
-| iGPU 780M | ADL | ADL | EMI: phần điện ngoài các nhân CPU, nhân với % iGPU đang chạy. Ghi `~` vì là ước lượng, lệch tối đa khoảng 3 W |
+| iGPU 780M | driver AMD (ADL) | ADL | EMI: phần điện ngoài các nhân CPU, nhân với % iGPU đang chạy. Ghi `~` vì là ước lượng, lệch tối đa khoảng 3 W |
 | RAM | Windows | không | không |
 
-Đã đọc thử mọi nguồn trên máy này, không cần quyền admin. Khi iGPU nghỉ, watt CPU bằng số "CPU package" mà các phần mềm khác hay hiện.
+Đã đọc thử mọi nguồn trên máy này, không cần quyền admin. Watt CPU là số "CPU package" mà các phần mềm khác hiện.
 
 ## Ràng buộc
 
@@ -54,13 +54,13 @@ Nhiệt độ và watt của RAM, lớp phủ trong game, đồ thị lịch s�
 - **Logo:** chip giữa mặt đồng hồ, đồng hồ kim, chữ H ghép bằng vạch sáng. *Người dùng chọn chip giữa mặt đồng hồ.*
 - **Thu nhỏ:** co thành ô bé vẫn hiện số, hoặc ẩn xuống taskbar. *Người dùng chọn ẩn xuống taskbar.*
 - **Nút ×:** cất vào khay cạnh đồng hồ như Zalo, Discord, hoặc ẩn xuống taskbar giống nút gạch ngang. *Người dùng chọn khay, vì × không được tắt hẳn chương trình.*
-- **Cách vẽ:** tự tính từng điểm ảnh bằng CPU, chữ nhờ GDI của Windows: cả chương trình dùng khoảng 1,3 MB RAM. Direct2D cho hình y hệt nhưng tốn thêm khoảng 5 MB và hơn chục luồng. egui và Tauri còn nặng hơn. *Tôi chọn cách đầu vì người dùng cần cực nhẹ.*
+- **Cách vẽ:** tự tính từng điểm ảnh bằng CPU, chữ nhờ GDI của Windows: cả chương trình dùng khoảng 1,2 MB RAM. Direct2D cho hình y hệt nhưng tốn thêm khoảng 5 MB và hơn chục luồng. egui và Tauri còn nặng hơn. *Tôi chọn cách đầu vì người dùng cần cực nhẹ.*
 
 ## Đạt khi
 
 - Nhiệt độ, watt và VRAM của RTX khớp `nvidia-smi` đọc cùng lúc.
-- Khi CPU chạy nặng ổn định, nhiệt độ lệch không quá 5 °C so với cảm biến nhiệt của Windows.
-- Watt CPU cộng watt iGPU bằng số cả chip của Windows. % CPU và RAM khớp số của Windows.
+- Nhiệt độ CPU, watt CPU, % và nhiệt độ iGPU khớp HWiNFO đọc cùng lúc, trung bình lệch không quá 2 °C, 2 W và 2%.
+- % CPU và RAM khớp số của Windows.
 - Ô nằm đúng màn phụ, giống hình ở trên, không lấy mất bàn phím của cửa sổ đang dùng.
 - Lúc ẩn, ở taskbar hay trong khay, không dùng CPU. Mở lại thì đúng chỗ, đúng cỡ, số mới.
 - Đo thật sau một phút chạy: đạt các mức RAM, CPU, VRAM ở phần Ràng buộc.
