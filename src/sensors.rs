@@ -23,7 +23,7 @@ use windows::{
     core::{PCSTR, PCWSTR, s, w},
 };
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Part {
     pub usage: Option<f32>,
     pub temp: Option<f32>,
@@ -31,13 +31,13 @@ pub struct Part {
 }
 
 /// GiB
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Memory {
     pub used: f32,
     pub total: f32,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Reading {
     pub cpu: Part,
     pub gpu: Part,

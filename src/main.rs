@@ -8,9 +8,12 @@ use std::{cell::RefCell, mem::replace, sync::LazyLock};
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ScreenToClient},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+        },
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
@@ -97,8 +100,12 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             WM_TIMER => {
                 APP.with_borrow_mut(|app| app.reading = app.sensors.read());
                 redraw(window);
-                let _ = ShowWindow(window, SW_SHOWNOACTIVATE); // stays hidden until the first reading
-                SetTimer(Some(window), 1, 1000, None);
+                if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+                    let _ = ShowWindow(window, SW_SHOWNOACTIVATE); // stays hidden until the first reading
+                    SetTimer(Some(window), 1, 1000, None);
+                    // Hands the memory that only starting needs back to Windows.
+                    let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                }
             }
             WM_NCHITTEST => {
                 let mut point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
@@ -141,6 +148,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
 
 /// Shows the widget as soon as it has numbers: at the start, and when it comes back.
 fn start(window: HWND) {
+    draw::forget();
     tray(window, NIM_DELETE);
     set_style(window, WIDGET);
     move_to(window, place::current());
@@ -155,6 +163,7 @@ fn stop(window: HWND) {
         let _ = KillTimer(Some(window), 1);
         let _ = ShowWindow(window, SW_HIDE);
     }
+    draw::forget();
 }
 
 /// Leaves only a button in the taskbar.
@@ -206,10 +215,21 @@ fn hover(window: HWND, mouse: u32) {
 
 fn redraw(window: HWND) {
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
+    let origin = POINT::default();
     APP.with_borrow(|app| {
         // If it fails, the next second draws it again.
-        let _ = draw::paint(unsafe { GetDpiForWindow(window) }, &app.reading, app.mouse, |dc, size| unsafe {
-            UpdateLayeredWindow(window, None, None, Some(&size), Some(dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)
+        let _ = draw::paint(unsafe { GetDpiForWindow(window) }, &app.reading, app.mouse, |dc, size, changed| {
+            let update = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                psize: &size,
+                hdcSrc: dc,
+                pptSrc: &origin,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &changed,
+                ..Default::default()
+            };
+            unsafe { UpdateLayeredWindowIndirect(window, &update) }.ok()
         });
     });
 }
