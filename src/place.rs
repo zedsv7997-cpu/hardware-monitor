@@ -12,7 +12,10 @@ use windows::{
     core::BOOL,
 };
 
-use crate::draw::{HEIGHT, WIDTH};
+use crate::draw::{
+    HEIGHT, WIDTH,
+    overlay::{GROUPS, ITEMS, Look, SIZES, Style},
+};
 
 const MARGIN: i32 = 24;
 
@@ -30,19 +33,61 @@ type Position = (bool, i32, i32);
 
 /// Where the widget belongs with the screens that are on right now
 pub fn current() -> (i32, i32) {
-    let saved = fs::read_to_string(file()).ok();
+    let saved = fs::read_to_string(file("position")).ok();
     choose(saved.as_deref().and_then(parse), &screens())
 }
 
 pub fn save(x: i32, y: i32) {
     if let Some((primary, x, y)) = locate(x, y, &screens()) {
-        let _ = fs::write(file(), format!("{primary} {x} {y}"));
+        let _ = fs::write(file("position"), format!("{primary} {x} {y}"));
     }
 }
 
+/// Whether the overlay was on the last time, and how it looked
+pub fn overlay() -> (bool, Look) {
+    let saved = fs::read_to_string(file("overlay")).ok();
+    saved.as_deref().and_then(parse_overlay).unwrap_or_default()
+}
+
+pub fn save_overlay(on: bool, look: &Look) {
+    let _ = fs::write(file("overlay"), overlay_text(on, look));
+}
+
+/// A line with the size, and one for each group and each item
+fn overlay_text(on: bool, look: &Look) -> String {
+    let groups = GROUPS.into_iter().zip(look.names).map(|(name, color)| (name, Style { shown: true, color }));
+    let items = ITEMS.into_iter().map(|item| item.key).zip(look.items);
+    let mut text = format!("{on} {}\n", look.pixels);
+    for (key, Style { shown, color }) in groups.chain(items) {
+        let color = color.map_or("default".into(), |color| format!("{color:06x}"));
+        text += &format!("{key} {shown} {color}\n");
+    }
+    text
+}
+
+/// What it does not know stays as usual.
+fn parse_overlay(text: &str) -> Option<(bool, Look)> {
+    let mut lines = text.lines();
+    let mut first = lines.next()?.split_whitespace();
+    let on = first.next()?.parse().ok()?;
+    let mut look = Look::default();
+    look.pixels = first.next()?.parse().ok().filter(|pixels| SIZES.contains(pixels))?;
+    for line in lines {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [key, shown, color] = words[..] else { continue };
+        let color = u32::from_str_radix(color, 16).ok().filter(|&color| color <= 0xffffff);
+        if let Some(group) = GROUPS.iter().position(|&name| name == key) {
+            look.names[group] = color;
+        } else if let Some(at) = ITEMS.iter().position(|item| item.key == key) {
+            look.items[at] = Style { shown: shown == "true", color };
+        }
+    }
+    Some((on, look))
+}
+
 /// Not next to the .exe, because that may be in a folder where only administrators can write, such as C:\
-fn file() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Windows sets it")).join("hardware-monitor-position.txt")
+fn file(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Windows sets it")).join(format!("hardware-monitor-{name}.txt"))
 }
 
 fn locate(x: i32, y: i32, screens: &[Screen]) -> Option<Position> {
@@ -151,6 +196,22 @@ mod tests {
     #[test]
     fn ignores_a_damaged_position() {
         assert_eq!(["", "2600 40", "false abc 1", "false 99999999999 1"].map(parse), [None; 4]);
+    }
+
+    #[test]
+    fn remembers_the_overlay() {
+        let mut look = Look { pixels: 18, ..Look::default() };
+        (look.names[2], look.items[0], look.items[20]) = (Some(0x00ff88), Style { shown: false, color: Some(0xff) }, Style { shown: true, color: None });
+        for saved in [(true, look), (false, Look::default())] {
+            assert_eq!(parse_overlay(&overlay_text(saved.0, &saved.1)), Some(saved));
+        }
+    }
+
+    #[test]
+    fn a_damaged_overlay_file_changes_nothing_else() {
+        assert_eq!(["", "true", "true 7000", "maybe 27"].map(parse_overlay), [None; 4]);
+        let usual = Some((true, Look::default()));
+        assert_eq!(["true 27", "true 27 default", "true 27\nfan-speed true ffffff\ncpu-temp"].map(parse_overlay), [usual; 3]);
     }
 
     #[test]

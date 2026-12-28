@@ -1,4 +1,7 @@
-use std::{cell::Cell, f32::consts::FRAC_1_SQRT_2, ops::Range, ptr::null_mut, slice::from_raw_parts_mut};
+pub mod overlay;
+pub mod settings;
+
+use std::{cell::{Cell, RefCell}, f32::consts::FRAC_1_SQRT_2, ops::Range, ptr::null_mut, slice::from_raw_parts_mut};
 
 use windows::{
     Win32::{
@@ -107,7 +110,7 @@ fn rounded(reading: &Reading) -> Reading {
         let valid = memory.filter(|m| m.used.is_finite() && m.total.is_finite() && m.total > 0.0);
         valid.map(|m| Memory { used: (m.used * 10.0).round_ties_even() / 10.0, ..m })
     };
-    Reading { cpu: part(reading.cpu), gpu: part(reading.gpu), igpu: part(reading.igpu), vram: memory(reading.vram), ram: memory(reading.ram) }
+    Reading { cpu: part(reading.cpu), gpu: part(reading.gpu), igpu: part(reading.igpu), vram: memory(reading.vram), ram: memory(reading.ram), ..*reading }
 }
 
 /// 0xAARRGGBB pixels that Windows can read from and write to
@@ -179,25 +182,37 @@ struct Canvas {
     /// What the bitmap shows, see `draw`
     shown: Option<(Reading, u32)>,
     glyphs: Vec<Glyph>,
-    /// Where Windows draws a new letter
+    /// Where Windows draws a new letter, and with which font
     letter: Bitmap,
+    pen: Option<(Font, HFONT)>,
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        self.pen_for(None);
+    }
 }
 
 impl Canvas {
     fn new(dpi: u32) -> Result<Self> {
+        let mut canvas = Self::blank(dpi, WIDTH, HEIGHT, TEMP_FONT)?;
+        canvas.still = vec![0; canvas.bitmap.pixels().len()];
+        canvas.draw_still();
+        Ok(canvas)
+    }
+
+    /// `largest` is the largest font that it will need.
+    fn blank(dpi: u32, width: i32, height: i32, largest: Font) -> Result<Self> {
         let scale = dpi as f32 / 96.0;
-        let bitmap = Bitmap::new(SIZE { cx: WIDTH * dpi as i32 / 96, cy: HEIGHT * dpi as i32 / 96 })?;
-        let side = (2.0 * TEMP_FONT.0 * scale) as i32;
+        let bitmap = Bitmap::new(SIZE { cx: width * dpi as i32 / 96, cy: height * dpi as i32 / 96 })?;
+        let side = (2.0 * largest.0 * scale) as i32;
         let letter = Bitmap::new(SIZE { cx: side, cy: side })?;
         unsafe {
             SetBkMode(letter.dc, TRANSPARENT);
             SetTextColor(letter.dc, COLORREF(WHITE));
             SetTextAlign(letter.dc, TA_BASELINE);
         }
-        let still = vec![0; (bitmap.size.cx * bitmap.size.cy) as usize];
-        let mut canvas = Self { bitmap, dpi, scale, still, glow: Default::default(), shown: None, glyphs: Vec::new(), letter };
-        canvas.draw_still();
-        Ok(canvas)
+        Ok(Self { bitmap, dpi, scale, still: Vec::new(), glow: Default::default(), shown: None, glyphs: Vec::new(), letter, pen: None })
     }
 
     /// Draws what never changes.
@@ -244,7 +259,7 @@ impl Canvas {
 
     /// Draws the parts that have changed since the last call, or all of them, and returns the area around them.
     fn draw(&mut self, reading: Reading, mouse: u32) -> Option<RECT> {
-        let Reading { cpu, gpu, igpu, vram, ram } = reading;
+        let Reading { cpu, gpu, igpu, vram, ram, .. } = reading;
         let before = self.shown.replace((reading, mouse));
         let all = before.is_none();
         let (old, old_mouse) = before.unwrap_or_default();
@@ -460,26 +475,41 @@ impl Canvas {
         }
     }
 
+    /// Gets a font ready for new letters. Making one takes Windows longer than drawing with it.
+    fn pen_for(&mut self, font: Option<Font>) {
+        if self.pen.map(|pen| pen.0) == font {
+            return;
+        }
+        unsafe {
+            if let Some((_, old)) = self.pen.take() {
+                SelectObject(self.letter.dc, GetStockObject(SYSTEM_FONT));
+                let _ = DeleteObject(old.into());
+            }
+            if let Some(font) = font {
+                let height = -(font.0 * self.scale).round() as i32;
+                let made = CreateFontW(
+                    height, 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, font.1,
+                );
+                SelectObject(self.letter.dc, made.into());
+                self.pen = Some((font, made));
+            }
+        }
+    }
+
     /// Where a letter is in `glyphs`, after drawing it if it is new
     fn glyph(&mut self, font: Font, letter: char) -> usize {
         if let Some(at) = self.glyphs.iter().position(|glyph| glyph.letter == letter && glyph.font == font) {
             return at;
         }
+        self.pen_for(Some(font));
         let (dc, side) = (self.letter.dc, self.letter.size.cx);
         let (pen, baseline) = (side / 4, side * 3 / 4);
         let (mut utf16, mut extent) = ([0; 2], SIZE::default());
         let text = letter.encode_utf16(&mut utf16);
         self.letter.pixels().fill(0);
         unsafe {
-            let height = -(font.0 * self.scale).round() as i32;
-            let made = CreateFontW(
-                height, 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, font.1,
-            );
-            let previous = SelectObject(dc, made.into());
             let _ = TextOutW(dc, pen, baseline, text);
             let _ = GetTextExtentPoint32W(dc, text, &mut extent);
-            SelectObject(dc, previous);
-            let _ = DeleteObject(made.into());
             let _ = GdiFlush();
         }
 
@@ -877,6 +907,7 @@ mod tests {
         igpu: Part { usage: Some(2.0), temp: Some(42.0), watts: Some(0.0) },
         vram: Some(Memory { used: 2.3, total: 8.0 }),
         ram: Some(Memory { used: 13.1, total: 30.7 }),
+        more: None,
     };
 
     #[test]
@@ -931,6 +962,7 @@ mod tests {
             igpu: Part { usage: Some(42.0), temp: Some(76.0), watts: Some(15.0) },
             vram: Some(Memory { used: 7.7, total: 8.0 }),
             ram: Some(Memory { used: 28.4, total: 31.0 }),
+            more: None,
         };
         for dpi in [96u32, 120, 144, 168, 192, 240] {
             for mouse in [HTNOWHERE, HTCAPTION, HTMINBUTTON, HTCLOSE] {
@@ -961,6 +993,7 @@ mod tests {
                 igpu: Part { usage: Some(250.0), temp: Some(f32::NEG_INFINITY), watts: Some(f32::NAN) },
                 vram: Some(Memory { used: 0.0, total: 0.0 }),
                 ram: Some(Memory { used: f32::NAN, total: 31.0 }),
+                more: None,
             },
             Reading {
                 cpu: Part { usage: Some(100.0), temp: Some(105.0), watts: Some(250.0) },
@@ -968,6 +1001,7 @@ mod tests {
                 igpu: Part { usage: Some(100.0), temp: Some(99.0), watts: Some(35.0) },
                 vram: Some(Memory { used: 24.0, total: 24.0 }),
                 ram: Some(Memory { used: 127.9, total: 128.0 }),
+                more: None,
             },
         ];
         for r in &nasty {
@@ -989,6 +1023,7 @@ mod tests {
             igpu: Part { usage: Some(12.0), temp: Some(58.0), watts: Some(7.0) },
             vram: Some(Memory { used: 6.9, total: 8.0 }),
             ram: Some(Memory { used: 19.4, total: 31.0 }),
+            more: None,
         };
         // Warm up once so GDI lazy caches initialize before taking baseline
         paint(192, &reading, HTCLOSE, |_, _, _| Ok(())).unwrap();

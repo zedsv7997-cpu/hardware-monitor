@@ -4,9 +4,13 @@ use std::{
     mem::{replace, size_of, size_of_val, transmute_copy},
     os::windows::{ffi::OsStringExt, io::AsRawHandle},
     ptr::null_mut,
+    sync::mpsc::{Receiver, Sender, channel},
+    thread,
+    time::Duration,
 };
 
 use windows::{
+    Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessorPerformanceInformation},
     Win32::{
         Devices::DeviceAndDriverInstallation::{
             CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
@@ -22,6 +26,7 @@ use windows::{
             Power::{GUID_DEVICE_ENERGY_METER, IOCTL_EMI_GET_MEASUREMENT, IOCTL_EMI_GET_METADATA},
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::{GetCurrentProcess, GetSystemTimes, SetProcessWorkingSetSize},
+            WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
         },
     },
     core::{GUID, PCSTR, PCWSTR, s, w},
@@ -48,15 +53,34 @@ pub struct Reading {
     pub igpu: Part,
     pub vram: Option<Memory>,
     pub ram: Option<Memory>,
+    pub more: Option<More>,
+}
+
+/// What only the overlay shows. Clocks are in MHz.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct More {
+    pub cpu_clock: Option<f32>,
+    /// Of the busiest logical processor
+    pub core_usage: Option<f32>,
+    pub gpu_clock: Option<f32>,
+    /// How busy the way to the memory is
+    pub vram_usage: Option<f32>,
+    pub vram_clock: Option<f32>,
+    pub igpu_clock: Option<f32>,
+    /// What programs have asked for, in memory and in the page file
+    pub commit: Option<Memory>,
 }
 
 #[derive(Default)]
 pub struct Sensors {
     cpu_times: (u64, u64),
-    thermometer: Option<Thermometer>,
+    core_times: Vec<(u64, u64)>,
+    clock: Option<Clock>,
+    thermometer: Option<Counter>,
     nvidia: Option<Nvidia>,
     amd: Option<Amd>,
-    energy: Option<Energy>,
+    /// (whole chip, sum of the CPU cores) in watts
+    power: Option<Slow<(f32, f32)>>,
 }
 
 impl Sensors {
@@ -64,30 +88,82 @@ impl Sensors {
     pub fn read(&mut self) -> Reading {
         let now = cpu_times();
         let cpu_usage = busy_percent(replace(&mut self.cpu_times, now), now);
+        let now = core_times();
+        let cores = replace(&mut self.core_times, now).into_iter().zip(&self.core_times);
+        let core_usage = cores.map(|(before, &after)| busy_percent(before, after)).reduce(f32::max);
+        let cpu_clock = self.clock.as_mut().and_then(Clock::read);
+        if cpu_clock.is_none() {
+            self.clock = Clock::open(); // tells the clock from its second read on
+        }
 
         let amd = read_or_reopen(&mut self.amd, Amd::open, Amd::read);
         let igpu_usage = amd.and_then(|a| a.igpu_usage);
-        let power = self.energy.as_mut().and_then(Energy::read);
-        if power.is_none() {
-            self.energy = Energy::open(); // tells the power from its second sample on
-        }
+        let power = self.power.get_or_insert_with(|| {
+            let mut energy = None;
+            Slow::new(move || {
+                let power = energy.as_mut().and_then(Energy::read);
+                if power.is_none() {
+                    energy = Energy::open(); // tells the power from its second sample on
+                }
+                power
+            })
+        });
+        let power = power.read();
         let nvidia = read_or_reopen(&mut self.nvidia, Nvidia::open, Nvidia::read);
+        let memory = memory();
 
         Reading {
             cpu: Part {
                 usage: Some(cpu_usage),
-                temp: read_or_reopen(&mut self.thermometer, Thermometer::open, Thermometer::read),
+                temp: read_or_reopen(&mut self.thermometer, Counter::thermometer, Counter::read).map(|kelvin| kelvin as f32 / 10.0 - 273.15),
                 watts: power.map(|(chip, _)| chip), // with the iGPU, like the "package power" of other programs
             },
-            gpu: nvidia.map(|n| n.0).unwrap_or_default(),
+            gpu: nvidia.map(|n| n.gpu).unwrap_or_default(),
             igpu: Part {
                 usage: igpu_usage,
                 temp: amd.and_then(|a| a.igpu_temp),
                 watts: power.zip(igpu_usage).map(|((chip, cores), usage)| igpu_watts(chip, cores, usage)),
             },
-            vram: nvidia.and_then(|n| n.1),
-            ram: ram(),
+            vram: nvidia.and_then(|n| n.vram),
+            ram: memory.map(|m| m.0),
+            more: Some(More {
+                cpu_clock,
+                core_usage,
+                gpu_clock: nvidia.and_then(|n| n.clock),
+                vram_usage: nvidia.and_then(|n| n.vram_usage),
+                vram_clock: nvidia.and_then(|n| n.vram_clock),
+                igpu_clock: amd.and_then(|a| a.igpu_clock),
+                commit: memory.map(|m| m.1),
+            }),
         }
+    }
+}
+
+/// A source that now and then takes a second to answer, as the energy meters do. It is read in a thread of its own, and
+/// meanwhile its last answer has to do, so that the other numbers go on.
+struct Slow<T> {
+    requests: Sender<()>,
+    answers: Receiver<Option<T>>,
+    last: Option<T>,
+    waiting: bool,
+}
+
+impl<T: Copy + Send + 'static> Slow<T> {
+    fn new(mut read: impl FnMut() -> Option<T> + Send + 'static) -> Self {
+        let (requests, requested) = channel();
+        let (answer, answers) = channel();
+        thread::spawn(move || requested.into_iter().try_for_each(|()| answer.send(read())));
+        Self { requests, answers, last: None, waiting: false }
+    }
+
+    fn read(&mut self) -> Option<T> {
+        if !self.waiting {
+            let _ = self.requests.send(());
+        }
+        let answer = self.answers.recv_timeout(Duration::from_millis(20));
+        self.waiting = answer.is_err();
+        self.last = answer.unwrap_or(self.last);
+        self.last
     }
 }
 
@@ -115,15 +191,26 @@ fn cpu_times() -> (u64, u64) {
     (ticks(idle), ticks(kernel) + ticks(user)) // kernel time includes idle time
 }
 
+/// The same for each logical processor
+fn core_times() -> Vec<(u64, u64)> {
+    let mut cores = [SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); 64];
+    let mut written = 0;
+    let _ = unsafe { NtQuerySystemInformation(SystemProcessorPerformanceInformation, cores.as_mut_ptr().cast(), size_of_val(&cores) as u32, &mut written) };
+    let cores = &cores[..written as usize / size_of_val(&cores[0])];
+    cores.iter().map(|core| (core.IdleTime as u64, (core.KernelTime + core.UserTime) as u64)).collect()
+}
+
 fn busy_percent(before: (u64, u64), after: (u64, u64)) -> f32 {
     let (idle, total) = (after.0 - before.0, after.1 - before.1);
     100.0 * total.saturating_sub(idle) as f32 / total.max(1) as f32
 }
 
-fn ram() -> Option<Memory> {
+/// (in use, asked for)
+fn memory() -> Option<(Memory, Memory)> {
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
-    Some(Memory { used: gib(status.ullTotalPhys - status.ullAvailPhys), total: gib(status.ullTotalPhys) })
+    let used = |total: u64, free: u64| Memory { used: gib(total.saturating_sub(free)), total: gib(total) };
+    Some((used(status.ullTotalPhys, status.ullAvailPhys), used(status.ullTotalPageFile, status.ullAvailPageFile)))
 }
 
 /// The chip has no meter for its iGPU, only for itself and for each core. What the cores leave also feeds the rest of
@@ -137,39 +224,38 @@ fn watts(before: (u64, u64), after: (u64, u64)) -> f32 {
     ((after.0 - before.0) as f64 / (after.1 - before.1).max(1) as f64 * 0.036) as f32
 }
 
-/// Windows' sensor for the CPU temperature. It goes along with what other programs show as Tctl/Tdie, while the one of
-/// AMD's library jumps and is about 9 °C lower.
-struct Thermometer(HANDLE);
+/// One of Windows' performance counters
+struct Counter(HANDLE);
 
-/// Asks for one counter of one thermal zone.
+/// Asks for one counter of one instance.
 #[repr(C)]
-struct ZoneQuestion {
+struct Question {
     counter: PERF_COUNTER_IDENTIFIER,
-    zone: [u16; 12], // its name, filled up to a multiple of 8 bytes
+    instance: [u16; 12], // its name, filled up to a multiple of 8 bytes
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct ZoneAnswer {
+struct Answer {
     header: PERF_DATA_HEADER,
     counter: PERF_COUNTER_HEADER,
     data: PERF_COUNTER_DATA,
-    value: [u32; 2], // in 0.1 K, and a filler
+    value: [u32; 2], // some have only the first half
 }
 
-impl Thermometer {
-    fn open() -> Option<Self> {
-        let mut question = ZoneQuestion {
+impl Counter {
+    fn open(set: u128, id: u32, instance: &str) -> Option<Self> {
+        let mut question = Question {
             counter: PERF_COUNTER_IDENTIFIER {
-                CounterSetGuid: GUID::from_u128(0x52bc5412_dac2_449c_8bc2_96443888fe6b), // "Thermal Zone Information"
-                Size: size_of::<ZoneQuestion>() as u32,
-                CounterId: 3, // "High Precision Temperature"
+                CounterSetGuid: GUID::from_u128(set),
+                Size: size_of::<Question>() as u32,
+                CounterId: id,
                 InstanceId: u32::MAX, // the name is enough
                 ..Default::default()
             },
-            zone: [0; 12],
+            instance: [0; 12],
         };
-        for (place, letter) in question.zone.iter_mut().zip(r"\_TZ.TZ01".encode_utf16()) {
+        for (place, letter) in question.instance.iter_mut().zip(instance.encode_utf16()) {
             *place = letter;
         }
         let mut query = HANDLE::default();
@@ -177,22 +263,55 @@ impl Thermometer {
             if PerfOpenQueryHandle(None, &mut query) != 0 {
                 return None;
             }
-            let thermometer = Self(query);
+            let counter = Self(query);
             PerfAddCounters(query, (&raw mut question).cast(), question.counter.Size);
-            (question.counter.Status == 0).then_some(thermometer)
+            (question.counter.Status == 0).then_some(counter)
         }
     }
 
-    fn read(&self) -> Option<f32> {
-        let (mut answer, mut written) = (ZoneAnswer::default(), 0);
+    /// Windows' sensor for the CPU temperature, in 0.1 K. It goes along with what other programs show as Tctl/Tdie,
+    /// while the one of AMD's library jumps and is about 9 °C lower.
+    fn thermometer() -> Option<Self> {
+        // "High Precision Temperature" in "Thermal Zone Information"
+        Self::open(0x52bc5412_dac2_449c_8bc2_96443888fe6b, 3, r"\_TZ.TZ01")
+    }
+
+    fn read(&self) -> Option<u64> {
+        let (mut answer, mut written) = (Answer::default(), 0);
         unsafe { PerfQueryCounterData(self.0, Some((&raw mut answer).cast()), size_of_val(&answer) as u32, &mut written) };
-        (answer.counter.dwType == PERF_SINGLE_COUNTER).then(|| answer.value[0] as f32 / 10.0 - 273.15)
+        let [low, high] = answer.value.map(u64::from);
+        let value = if answer.data.dwDataSize > 4 { high << 32 | low } else { low };
+        (answer.counter.dwType == PERF_SINGLE_COUNTER).then_some(value)
     }
 }
 
-impl Drop for Thermometer {
+impl Drop for Counter {
     fn drop(&mut self) {
         unsafe { PerfCloseQueryHandle(self.0) };
+    }
+}
+
+/// The clock of the CPU as the Task Manager shows it, from two counters: how much one grows for each step of the other
+struct Clock {
+    counters: [Counter; 2],
+    last: [u64; 2],
+}
+
+impl Clock {
+    fn open() -> Option<Self> {
+        // "Actual Frequency" in "Processor Information", and what Windows divides it by
+        let open = |id| Counter::open(0xb4fc721a_0378_476f_89ba_a5a79f810b36, id, "_Total");
+        let counters = [open(33)?, open(34)?];
+        let last = [counters[0].read()?, counters[1].read()?];
+        Some(Self { counters, last })
+    }
+
+    /// The average in MHz since the previous call
+    fn read(&mut self) -> Option<f32> {
+        let now = [self.counters[0].read()?, self.counters[1].read()?];
+        let last = replace(&mut self.last, now);
+        let steps = now[1].checked_sub(last[1]).filter(|&steps| steps > 0)?;
+        Some(now[0].checked_sub(last[0])? as f32 / steps as f32)
     }
 }
 
@@ -304,6 +423,16 @@ struct Nvidia {
     temp: unsafe extern "system" fn(*mut c_void, i32, *mut u32) -> i32,
     power: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32, // in mW
     memory: unsafe extern "system" fn(*mut c_void, *mut NvmlMemory) -> i32,
+    clock: unsafe extern "system" fn(*mut c_void, i32, *mut u32) -> i32, // in MHz
+}
+
+#[derive(Clone, Copy)]
+struct NvidiaReading {
+    gpu: Part,
+    clock: Option<f32>,
+    vram: Option<Memory>,
+    vram_usage: Option<f32>,
+    vram_clock: Option<f32>,
 }
 
 #[repr(C)]
@@ -328,6 +457,7 @@ impl Nvidia {
                 temp: library.find(s!("nvmlDeviceGetTemperature"))?,
                 power: library.find(s!("nvmlDeviceGetPowerUsage"))?,
                 memory: library.find(s!("nvmlDeviceGetMemoryInfo_v2"))?,
+                clock: library.find(s!("nvmlDeviceGetClockInfo"))?,
                 library,
             };
             let ready = init() == 0 && get_gpu(0, &mut nvidia.gpu) == 0;
@@ -337,7 +467,7 @@ impl Nvidia {
         }
     }
 
-    fn read(&self) -> Option<(Part, Option<Memory>)> {
+    fn read(&self) -> Option<NvidiaReading> {
         let (mut usage, mut temp, mut milliwatts) = ([0; 2], 0, 0);
         let mut memory = NvmlMemory { version: size_of::<NvmlMemory>() as u32 | 2 << 24, ..Default::default() };
         unsafe {
@@ -345,13 +475,24 @@ impl Nvidia {
             if (self.temp)(self.gpu, 0, &mut temp) != 0 {
                 return None;
             }
-            let part = Part {
-                usage: ((self.usage)(self.gpu, &mut usage) == 0).then(|| usage[0] as f32),
+            let usage = ((self.usage)(self.gpu, &mut usage) == 0).then(|| usage.map(|percent| percent as f32));
+            let clock = |of| {
+                let mut clock = 0;
+                ((self.clock)(self.gpu, of, &mut clock) == 0).then_some(clock as f32)
+            };
+            let gpu = Part {
+                usage: usage.map(|usage| usage[0]),
                 temp: Some(temp as f32),
                 watts: ((self.power)(self.gpu, &mut milliwatts) == 0).then(|| milliwatts as f32 / 1000.0),
             };
             let known = (self.memory)(self.gpu, &mut memory) == 0;
-            Some((part, known.then(|| Memory { used: gib(memory.used), total: gib(memory.total) })))
+            Some(NvidiaReading {
+                gpu,
+                clock: clock(0), // of the graphics part
+                vram: known.then(|| Memory { used: gib(memory.used), total: gib(memory.total) }),
+                vram_usage: usage.map(|usage| usage[1]),
+                vram_clock: clock(2),
+            })
         }
     }
 }
@@ -378,6 +519,7 @@ struct Amd {
 struct AmdReading {
     igpu_usage: Option<f32>,
     igpu_temp: Option<f32>,
+    igpu_clock: Option<f32>,
 }
 
 type AdlMalloc = extern "system" fn(i32) -> *mut c_void;
@@ -437,6 +579,7 @@ impl Amd {
         Some(AmdReading {
             igpu_usage: sensor(19), // ADL_PMLOG_INFO_ACTIVITY_GFX
             igpu_temp: sensor(28),  // ADL_PMLOG_TEMPERATURE_GFX
+            igpu_clock: sensor(1),  // ADL_PMLOG_CLK_GFXCLK
         })
     }
 }
@@ -454,7 +597,7 @@ impl Drop for Amd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{thread::sleep, time::Duration};
+    use std::{thread::sleep, time::Instant};
 
     #[test]
     fn cpu_usage_is_the_busy_share_between_two_samples() {
@@ -498,6 +641,23 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_source_does_not_hold_up_the_others() {
+        let mut count = 0;
+        let mut slow = Slow::new(move || {
+            count += 1;
+            sleep(Duration::from_millis(if count == 2 { 1000 } else { 0 }));
+            Some(count)
+        });
+        let next = |slow: &mut Slow<i32>, last| (0..200).map(|_| slow.read()).find(|now| *now != last);
+        assert_eq!(next(&mut slow, None), Some(Some(1)));
+        let start = Instant::now();
+        assert_eq!([slow.read(), slow.read()], [Some(1); 2], "the last answer, while the second one takes its time");
+        assert!(start.elapsed() < Duration::from_millis(700));
+        assert_eq!(next(&mut slow, Some(1)), Some(Some(2)));
+        assert_eq!(next(&mut slow, Some(2)), Some(Some(3)));
+    }
+
+    #[test]
     fn live_reading_is_complete_and_plausible() {
         let mut sensors = Sensors::default();
         sensors.read();
@@ -512,6 +672,16 @@ mod tests {
         for memory in [r.vram.unwrap(), r.ram.unwrap()] {
             assert!(memory.used > 0.0 && memory.used < memory.total);
         }
+        let more = r.more.unwrap();
+        for clock in [more.cpu_clock, more.gpu_clock, more.vram_clock, more.igpu_clock] {
+            assert!((100.0..=20000.0).contains(&clock.unwrap()));
+        }
+        for usage in [more.core_usage, more.vram_usage] {
+            assert!((0.0..=100.0).contains(&usage.unwrap()));
+        }
+        assert!(more.core_usage >= r.cpu.usage.map(|usage| usage - 1.0), "the busiest core is not below the average");
+        let commit = more.commit.unwrap();
+        assert!(commit.used > r.ram.unwrap().used / 2.0 && commit.used < commit.total);
     }
 
     #[test]
