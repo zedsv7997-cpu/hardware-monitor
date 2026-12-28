@@ -1,5 +1,5 @@
 //! Reads the sensors in a thread of its own, because now and then the energy meters take a second to answer. The
-//! windows would not react to the mouse meanwhile.
+//! window would not react to the mouse meanwhile.
 
 use std::{
     sync::mpsc::{Receiver, Sender, channel},
