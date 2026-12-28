@@ -2,7 +2,6 @@
 
 mod draw;
 mod place;
-mod reader;
 mod sensors;
 
 use std::{cell::RefCell, mem::replace, sync::LazyLock, thread::sleep, time::Duration};
@@ -25,17 +24,14 @@ use windows::{
     core::{PCWSTR, Result, w},
 };
 
-use reader::Reader;
-use sensors::Reading;
+use sensors::{Reading, Sensors};
 
 #[derive(Default)]
 struct App {
-    reader: Option<Reader>,
+    sensors: Sensors,
     reading: Reading,
     /// What the mouse is on, see `draw::hit`
     mouse: u32,
-    /// Whether the widget belongs on the screen now, and not only in the taskbar or next to the clock
-    widget: bool,
 }
 
 const CLASS: PCWSTR = w!("HardwareMonitor");
@@ -50,8 +46,6 @@ const MINIMIZED: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMO
 
 /// What the icon next to the clock sends, with the mouse message as `lparam`
 const TRAY: u32 = WM_APP;
-/// What the reader sends when it has new numbers
-const READING: u32 = WM_APP + 1;
 /// The timer of the second `give_back`. Timer 1 asks for the readings.
 const SETTLED: usize = 2;
 /// What the taskbar sends when it has restarted and forgotten that icon
@@ -95,7 +89,6 @@ fn main() -> Result<()> {
             Some(instance),
             None,
         )?;
-        APP.with_borrow_mut(|app| app.reader = Some(Reader::new(window, READING)));
         start(window);
 
         let mut message = MSG::default();
@@ -114,20 +107,12 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
                 give_back();
             }
             WM_TIMER => {
-                APP.with_borrow(|app| app.reader.iter().for_each(Reader::request));
-                SetTimer(Some(window), 1, 1000, None);
-            }
-            READING => {
-                let widget = APP.with_borrow_mut(|app| {
-                    app.reading = app.reader.as_ref().and_then(Reader::take).unwrap_or(app.reading);
-                    app.widget
-                });
-                if widget {
-                    redraw(window);
-                    if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
-                        let _ = ShowWindow(window, SW_SHOWNOACTIVATE); // stays hidden until the first reading
-                        tidy(window); // starting needs a lot
-                    }
+                APP.with_borrow_mut(|app| app.reading = app.sensors.read());
+                redraw(window);
+                if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+                    let _ = ShowWindow(window, SW_SHOWNOACTIVATE); // stays hidden until the first reading
+                    SetTimer(Some(window), 1, 1000, None);
+                    tidy(window); // starting needs a lot
                 }
             }
             WM_NCHITTEST => {
@@ -175,15 +160,13 @@ fn start(window: HWND) {
     tray(window, NIM_DELETE);
     set_style(window, WIDGET);
     move_to(window, place::current());
-    APP.with_borrow_mut(|app| app.widget = true);
-    APP.with_borrow(|app| app.reader.iter().for_each(Reader::begin));
+    APP.with_borrow_mut(|app| app.sensors.read()); // the averages count from here
     unsafe { SetTimer(Some(window), 1, 200, None) };
 }
 
 /// Hides the widget and stops reading, until `start`.
 fn stop(window: HWND) {
     hover(window, HTNOWHERE);
-    APP.with_borrow_mut(|app| app.widget = false);
     unsafe {
         let _ = KillTimer(Some(window), 1);
         let _ = ShowWindow(window, SW_HIDE);

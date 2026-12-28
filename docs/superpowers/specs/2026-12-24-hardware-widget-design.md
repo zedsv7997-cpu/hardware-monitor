@@ -35,7 +35,7 @@ Liếc sang màn phụ là biết CPU, RTX 5060, iGPU và RAM đang dùng bao nh
 | iGPU 780M | driver AMD (ADL) | ADL | EMI: phần điện ngoài các nhân CPU, nhân với % iGPU đang chạy. Ghi `~` vì là ước lượng, lệch tối đa khoảng 3 W |
 | RAM | Windows | không | không |
 
-Cảm biến được đọc ở một luồng riêng để cửa sổ luôn phản hồi ngay. Đồng hồ điện của Windows lại có luồng của nó, vì thỉnh thoảng nó mất gần một giây mới trả lời: lúc đó số watt cũ được giữ lại, các số khác vẫn chạy.
+Đồng hồ điện của Windows được đọc ở một luồng riêng, vì thỉnh thoảng nó mất gần một giây mới trả lời: lúc đó số watt cũ được giữ lại, các số khác vẫn chạy và cửa sổ vẫn phản hồi. Các nguồn còn lại đều trả lời trong 1,5 ms. Tốn CPU nhất là driver AMD, khoảng ba phần tư, và nó không có cách hỏi nào rẻ hơn trên chip này.
 
 Đã đọc thử mọi nguồn trên máy này, không cần quyền admin. Watt CPU là số "CPU package" mà các phần mềm khác hiện.
 
