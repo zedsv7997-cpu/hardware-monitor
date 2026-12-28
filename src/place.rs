@@ -14,7 +14,7 @@ use windows::{
 
 use crate::draw::{
     HEIGHT, WIDTH,
-    overlay::{GROUPS, ITEMS, Look, SIZES, Style},
+    overlay::{GROUPS, ITEMS, Look, SIZES, Style, letters},
 };
 
 const MARGIN: i32 = 24;
@@ -53,14 +53,17 @@ pub fn save_overlay(on: bool, look: &Look) {
     let _ = fs::write(file("overlay"), overlay_text(on, look));
 }
 
-/// A line with the size, and one for each group and each item
+/// A line with the size, one for each group and each item, and one for each name that the user has given
 fn overlay_text(on: bool, look: &Look) -> String {
-    let groups = GROUPS.into_iter().zip(look.names).map(|(name, color)| (name, Style { shown: true, color }));
+    let groups = GROUPS.into_iter().zip(look.names).map(|(key, name)| (key, Style { shown: !name.hidden, color: name.color }));
     let items = ITEMS.into_iter().map(|item| item.key).zip(look.items);
     let mut text = format!("{on} {}\n", look.pixels);
     for (key, Style { shown, color }) in groups.chain(items) {
         let color = color.map_or("default".into(), |color| format!("{color:06x}"));
         text += &format!("{key} {shown} {color}\n");
+    }
+    for (group, key) in GROUPS.into_iter().enumerate().filter(|&(group, key)| look.name(group) != key) {
+        text += &format!("name {key} {}\n", look.name(group));
     }
     text
 }
@@ -73,11 +76,15 @@ fn parse_overlay(text: &str) -> Option<(bool, Look)> {
     let mut look = Look::default();
     look.pixels = first.next()?.parse().ok().filter(|pixels| SIZES.contains(pixels))?;
     for line in lines {
+        if let Some((key, name)) = line.strip_prefix("name ").and_then(|rest| rest.split_once(' ')) {
+            GROUPS.iter().position(|&group| group == key).inspect(|&group| look.names[group].letters = letters(name));
+            continue;
+        }
         let words: Vec<&str> = line.split_whitespace().collect();
         let [key, shown, color] = words[..] else { continue };
         let color = u32::from_str_radix(color, 16).ok().filter(|&color| color <= 0xffffff);
         if let Some(group) = GROUPS.iter().position(|&name| name == key) {
-            look.names[group] = color;
+            (look.names[group].hidden, look.names[group].color) = (shown == "false", color);
         } else if let Some(at) = ITEMS.iter().position(|item| item.key == key) {
             look.items[at] = Style { shown: shown == "true", color };
         }
@@ -201,7 +208,8 @@ mod tests {
     #[test]
     fn remembers_the_overlay() {
         let mut look = Look { pixels: 18, ..Look::default() };
-        (look.names[2], look.items[0], look.items[20]) = (Some(0x00ff88), Style { shown: false, color: Some(0xff) }, Style { shown: true, color: None });
+        (look.names[1].letters, look.names[2].hidden) = (letters("RTX 5060 Laptop"), true);
+        (look.names[2].color, look.items[0], look.items[20]) = (Some(0x00ff88), Style { shown: false, color: Some(0xff) }, Style { shown: true, color: None });
         for saved in [(true, look), (false, Look::default())] {
             assert_eq!(parse_overlay(&overlay_text(saved.0, &saved.1)), Some(saved));
         }
@@ -211,7 +219,7 @@ mod tests {
     fn a_damaged_overlay_file_changes_nothing_else() {
         assert_eq!(["", "true", "true 7000", "maybe 27"].map(parse_overlay), [None; 4]);
         let usual = Some((true, Look::default()));
-        assert_eq!(["true 27", "true 27 default", "true 27\nfan-speed true ffffff\ncpu-temp"].map(parse_overlay), [usual; 3]);
+        assert_eq!(["true 27", "true 27 default", "true 27\nfan-speed true ffffff\ncpu-temp\nVRAM true ff0000\nname\nname VRAM x\nname GPU  "].map(parse_overlay), [usual; 3]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, RECT, SIZE},
         Graphics::Gdi::*,
-        UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMINBUTTON, HTNOWHERE},
+        UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMENU, HTMINBUTTON, HTNOWHERE},
     },
     core::{PCWSTR, Result, w},
 };
@@ -55,13 +55,14 @@ const BTN_HOVER: u32 = 0x2e3b49;
 const RED: u32 = 0xe53945;
 const MISSING: &str = "–";
 
-/// The buttons by their Windows names, each with its place in the header bar.
+/// The buttons by their Windows names, each with its place in the header bar. The first one opens the settings.
 /// Odd dimensions (23×19) center the `–` and `×` glyphs cleanly on pixel centers at 96 dpi.
-const BUTTONS: [(u32, Area); 2] = [
+const BUTTONS: [(u32, Area); 3] = [
+    (HTMENU, [OX + 132.0, OY + 8.0, OX + 155.0, OY + 27.0]),
     (HTMINBUTTON, [OX + 158.0, OY + 8.0, OX + 181.0, OY + 27.0]),
     (HTCLOSE, [OX + 184.0, OY + 8.0, OX + 207.0, OY + 27.0]),
 ];
-const BOTH_BUTTONS: Area = [OX + 158.0, OY + 8.0, OX + 207.0, OY + 27.0];
+const ALL_BUTTONS: Area = [OX + 132.0, OY + 8.0, OX + 207.0, OY + 27.0];
 
 type Font = (f32, PCWSTR);
 const HEADER_FONT: Font = (11.5, w!("Bahnschrift SemiBold"));
@@ -167,6 +168,8 @@ struct Glyph {
     area: RECT,
     /// How much of each pixel in there it covers
     cover: Vec<u8>,
+    /// The same for its dark edge, which only the overlay has, see `Canvas::draw_cells`
+    edge: Vec<u8>,
 }
 
 /// Everything is drawn here, pixel by pixel, because Direct2D would cost 5 MB and a dozen threads. Windows only draws
@@ -204,7 +207,7 @@ impl Canvas {
     /// `largest` is the largest font that it will need.
     fn blank(dpi: u32, width: i32, height: i32, largest: Font) -> Result<Self> {
         let scale = dpi as f32 / 96.0;
-        let bitmap = Bitmap::new(SIZE { cx: width * dpi as i32 / 96, cy: height * dpi as i32 / 96 })?;
+        let bitmap = Bitmap::new(pixel_size(dpi, width, height))?;
         let side = (2.0 * largest.0 * scale) as i32;
         let letter = Bitmap::new(SIZE { cx: side, cy: side })?;
         unsafe {
@@ -265,7 +268,7 @@ impl Canvas {
         let (old, old_mouse) = before.unwrap_or_default();
 
         let parts: [(bool, Area, &dyn Fn(&mut Self)); 6] = [
-            (mouse != old_mouse, BOTH_BUTTONS, &|canvas| canvas.buttons(mouse)),
+            (mouse != old_mouse, ALL_BUTTONS, &|canvas| canvas.buttons(mouse)),
             (cpu != old.cpu, HERO_CARDS[0].0, &|canvas| canvas.hero_values(0, cpu)),
             (gpu != old.gpu, HERO_CARDS[1].0, &|canvas| canvas.hero_values(1, gpu)),
             (vram != old.vram, VRAM_ROW, &|canvas| canvas.memory_values(VRAM_ROW, vram, true)),
@@ -449,21 +452,24 @@ impl Canvas {
         }
     }
 
+    /// Without the mouse on the widget, only the one for the settings shows.
     fn buttons(&mut self, mouse: u32) {
-        if mouse == HTNOWHERE {
-            return;
-        }
         for (button, area) in BUTTONS {
+            if mouse == HTNOWHERE && button != HTMENU {
+                continue;
+            }
             let [left, top, right, bottom] = area;
             let (x, y) = ((left + right) / 2.0, (top + bottom) / 2.0);
-            let mut color = MUTED;
+            let mut color = if mouse == HTNOWHERE { DIM } else { MUTED };
             if button == mouse {
                 color = WHITE;
                 let back = if button == HTCLOSE { RED } else { BTN_HOVER };
                 self.fill_box(area, 6.0, |_| back, |d| d);
             }
             let line = |along: f32, across: f32, half: f32| (along.abs() - half).max(across.abs() - 0.8);
-            if button == HTMINBUTTON {
+            if button == HTMENU {
+                self.fill(area, color, |px, py| gear(px - x, py - y));
+            } else if button == HTMINBUTTON {
                 self.fill(area, color, |px, py| line(px - x, py - y, 4.0));
             } else {
                 let cross = |px: f32, py: f32| {
@@ -524,7 +530,7 @@ impl Canvas {
             cover.extend(row.iter().map(|&white| white as u8));
         }
         let _ = unsafe { OffsetRect(&mut area, -pen, -baseline) };
-        self.glyphs.push(Glyph { font, letter, advance: extent.cx, area, cover });
+        self.glyphs.push(Glyph { font, letter, advance: extent.cx, area, cover, edge: Vec::new() });
         self.glyphs.len() - 1
     }
 
@@ -539,23 +545,32 @@ impl Canvas {
 
     /// `align` says where `x` is on the text: at its left or its right.
     fn text(&mut self, text: &str, x: f32, baseline: f32, font: Font, align: TEXT_ALIGN_OPTIONS, color: u32) {
+        // rounded down, as Windows does it
+        self.letters(text, x, baseline, font, align, |glyph| (glyph.area, &glyph.cover), |pixel, cover| *pixel = weigh(*pixel, color, cover as u32 + 1, 0));
+    }
+
+    /// Goes through the pixels of a text. `shape` says what to take from each letter: an area, and a value for each pixel
+    /// in there.
+    fn letters(&mut self, text: &str, x: f32, baseline: f32, font: Font, align: TEXT_ALIGN_OPTIONS, shape: impl Fn(&Glyph) -> (RECT, &[u8]), draw: impl Fn(&mut u32, u8)) {
         let (mut pen, baseline) = ((x * self.scale).round() as i32, (baseline * self.scale).round() as i32);
         if align == TA_RIGHT {
             pen -= self.measure(text, font);
         }
+        let SIZE { cx, cy } = self.bitmap.size;
         for letter in text.chars() {
             let at = self.glyph(font, letter);
-            let Glyph { advance, area, cover, .. } = &self.glyphs[at];
-            let width = (area.right - area.left).max(1) as usize;
-            for (row, cover) in (baseline + area.top..).zip(cover.chunks(width)) {
-                let start = row * self.bitmap.size.cx + pen + area.left;
-                for (pixel, &cover) in self.bitmap.pixels()[start as usize..].iter_mut().zip(cover) {
-                    if cover > 0 {
-                        *pixel = weigh(*pixel, color, cover as u32 + 1, 0); // rounded down, as Windows does it
-                    }
+            let (area, values) = shape(&self.glyphs[at]);
+            let (left, width) = (pen + area.left, (area.right - area.left).max(1) as usize);
+            for (row, values) in (baseline + area.top..).zip(values.chunks(width)) {
+                // A name that the user has typed may hold letters of any height and width.
+                if !(0..cy).contains(&row) || left >= cx {
+                    continue;
                 }
+                let pixels = &mut self.bitmap.pixels()[(row * cx + left.max(0)) as usize..((row + 1) * cx) as usize];
+                let shown = values.iter().skip(left.min(0).unsigned_abs() as usize);
+                pixels.iter_mut().zip(shown).filter(|(_, value)| **value > 0).for_each(|(pixel, &value)| draw(pixel, value));
             }
-            pen += advance;
+            pen += self.glyphs[at].advance;
         }
     }
 
@@ -671,12 +686,27 @@ impl Canvas {
 
 }
 
+/// In pixels
+fn pixel_size(dpi: u32, width: i32, height: i32) -> SIZE {
+    let pixels = |length: i32| (length * dpi as i32 / 96).max(1);
+    SIZE { cx: pixels(width), cy: pixels(height) }
+}
+
 fn blend(pixels: &mut [u32], color: u32, coverage: f32) {
     if coverage == 1.0 {
         pixels.fill(color);
     } else if coverage > 0.0 {
         pixels.iter_mut().for_each(|pixel| *pixel = mix(*pixel, color, coverage));
     }
+}
+
+/// Distance to a gear wheel around `(0, 0)`: a ring with eight teeth
+fn gear(x: f32, y: f32) -> f32 {
+    let step = std::f32::consts::FRAC_PI_4;
+    let (sin, cos) = ((y.atan2(x) / step).round() * step).sin_cos();
+    let (along, across) = (x * cos + y * sin, y * cos - x * sin); // seen from the nearest tooth
+    let tooth = ((along - 5.2).abs() - 1.1).max(across.abs() - 1.1);
+    ((length(x, y) - 3.6).abs() - 1.1).min(tooth)
 }
 
 /// Signed distance to a rounded box
@@ -725,7 +755,7 @@ fn mix(from: u32, to: u32, share: f32) -> u32 {
 #[inline(always)]
 fn weigh(from: u32, to: u32, weight: u32, round: u32) -> u32 {
     let channel = |shift: u32| ((from >> shift & 0xff) * (256 - weight) + (to >> shift & 0xff) * weight + round) >> 8 << shift;
-    channel(16) | channel(8) | channel(0)
+    channel(24) | channel(16) | channel(8) | channel(0)
 }
 
 fn gradient(stops: &[(f32, u32)], at: f32) -> u32 {
@@ -774,7 +804,11 @@ fn whole(value: Option<f32>, unit: &str) -> String {
     value.map_or(MISSING.into(), |v| format!("{v:.0}{unit}"))
 }
 
+/// In MB if there is less than one GB
 fn gigabytes(memory: Memory) -> String {
+    if memory.total < 1.0 {
+        return format!("{:.0}/{:.0} MB", memory.used * 1024.0, memory.total * 1024.0);
+    }
     format!("{:.1}/{:.0} GB", memory.used, memory.total)
 }
 
@@ -816,6 +850,7 @@ mod tests {
     #[test]
     fn memory_shows_one_decimal_and_a_whole_total() {
         assert_eq!(gigabytes(Memory { used: 6.94, total: 7.96 }), "6.9/8 GB");
+        assert_eq!(gigabytes(Memory { used: 0.15, total: 0.5 }), "154/512 MB");
     }
 
     #[test]
@@ -843,8 +878,8 @@ mod tests {
 
     #[test]
     fn the_mouse_finds_the_buttons_and_drags_by_the_rest() {
-        assert_eq!([hit(OX + 170.0, OY + 18.0), hit(OX + 196.0, OY + 18.0)], [HTMINBUTTON, HTCLOSE]);
-        assert_eq!([hit(OX + 150.0, OY + 18.0), hit(OX + 215.0, OY + 18.0), hit(OX + 196.0, OY + 35.0)], [HTCAPTION; 3]);
+        assert_eq!([hit(OX + 143.0, OY + 18.0), hit(OX + 170.0, OY + 18.0), hit(OX + 196.0, OY + 18.0)], [HTMENU, HTMINBUTTON, HTCLOSE]);
+        assert_eq!([hit(OX + 125.0, OY + 18.0), hit(OX + 215.0, OY + 18.0), hit(OX + 196.0, OY + 35.0)], [HTCAPTION; 3]);
     }
 
     #[test]
@@ -867,6 +902,21 @@ mod tests {
         assert_eq!(hover_min[1], mix(0, BTN_HOVER, CARD_ALPHA));
         assert_eq!(hover_close[2], mix(0, WHITE, CARD_ALPHA));
         assert_eq!(hover_close[3], mix(0, RED, CARD_ALPHA));
+    }
+
+    #[test]
+    fn the_gear_for_the_settings_always_shows() {
+        let looks = |mouse| {
+            let mut colors = [0; 3];
+            // the ring to the left and to the right of its middle, and the button behind it
+            let show = |dc, _, _| Ok(colors = [(147, 23), (154, 23), (142, 16)].map(|(x, y)| rgb(dc, x, y)));
+            paint(96, &Reading::default(), mouse, show).unwrap();
+            colors
+        };
+        let [idle, card, gear] = [HTNOWHERE, HTCAPTION, HTMENU].map(looks);
+        assert_eq!([idle[0], card[0], gear[0]], [DIM, MUTED, WHITE].map(|color| mix(0, color, CARD_ALPHA)));
+        assert_eq!([idle[1], card[1], gear[1]], [idle[0], card[0], gear[0]]);
+        assert!(idle[2] == card[2] && gear[2] == mix(0, BTN_HOVER, CARD_ALPHA));
     }
 
     #[test]

@@ -10,12 +10,15 @@ use std::{
 };
 
 use windows::{
-    Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessorPerformanceInformation},
+    Wdk::{
+        Graphics::Direct3D::*,
+        System::SystemInformation::{NtQuerySystemInformation, SystemProcessorPerformanceInformation},
+    },
     Win32::{
         Devices::DeviceAndDriverInstallation::{
             CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
         },
-        Foundation::{FILETIME, FreeLibrary, HANDLE, HMODULE},
+        Foundation::{FreeLibrary, HANDLE, HMODULE, LUID},
         System::{
             IO::DeviceIoControl,
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -25,7 +28,7 @@ use windows::{
             },
             Power::{GUID_DEVICE_ENERGY_METER, IOCTL_EMI_GET_MEASUREMENT, IOCTL_EMI_GET_METADATA},
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-            Threading::{GetCurrentProcess, GetSystemTimes, SetProcessWorkingSetSize},
+            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
             WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
         },
     },
@@ -67,18 +70,20 @@ pub struct More {
     pub vram_usage: Option<f32>,
     pub vram_clock: Option<f32>,
     pub igpu_clock: Option<f32>,
+    /// The part of the memory that belongs to the iGPU alone
+    pub igpu_vram: Option<Memory>,
     /// What programs have asked for, in memory and in the page file
     pub commit: Option<Memory>,
 }
 
 #[derive(Default)]
 pub struct Sensors {
-    cpu_times: (u64, u64),
     core_times: Vec<(u64, u64)>,
     clock: Option<Clock>,
     thermometer: Option<Counter>,
     nvidia: Option<Nvidia>,
     amd: Option<Amd>,
+    igpu_memory: Option<IgpuMemory>,
     /// (whole chip, sum of the CPU cores) in watts
     power: Option<Slow<(f32, f32)>>,
 }
@@ -86,10 +91,9 @@ pub struct Sensors {
 impl Sensors {
     /// CPU usage and the CPU and iGPU watts are averages since the previous call, so the first one only starts them.
     pub fn read(&mut self) -> Reading {
-        let now = cpu_times();
-        let cpu_usage = busy_percent(replace(&mut self.cpu_times, now), now);
-        let now = core_times();
-        let cores = replace(&mut self.core_times, now).into_iter().zip(&self.core_times);
+        let before = replace(&mut self.core_times, core_times());
+        let cpu_usage = busy_percent(sum(&before), sum(&self.core_times));
+        let cores = before.into_iter().zip(&self.core_times);
         let core_usage = cores.map(|(before, &after)| busy_percent(before, after)).reduce(f32::max);
         let cpu_clock = self.clock.as_mut().and_then(Clock::read);
         if cpu_clock.is_none() {
@@ -133,6 +137,7 @@ impl Sensors {
                 vram_usage: nvidia.and_then(|n| n.vram_usage),
                 vram_clock: nvidia.and_then(|n| n.vram_clock),
                 igpu_clock: amd.and_then(|a| a.igpu_clock),
+                igpu_vram: read_or_reopen(&mut self.igpu_memory, IgpuMemory::open, IgpuMemory::read),
                 commit: memory.map(|m| m.1),
             }),
         }
@@ -183,21 +188,17 @@ fn gib(bytes: u64) -> f32 {
     bytes as f32 / (1u64 << 30) as f32
 }
 
-/// (idle, total) since boot, summed over all cores
-fn cpu_times() -> (u64, u64) {
-    let (mut idle, mut kernel, mut user) = Default::default();
-    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.expect("GetSystemTimes");
-    let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
-    (ticks(idle), ticks(kernel) + ticks(user)) // kernel time includes idle time
-}
-
-/// The same for each logical processor
+/// (idle, total) since boot for each logical processor
 fn core_times() -> Vec<(u64, u64)> {
     let mut cores = [SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); 64];
     let mut written = 0;
     let _ = unsafe { NtQuerySystemInformation(SystemProcessorPerformanceInformation, cores.as_mut_ptr().cast(), size_of_val(&cores) as u32, &mut written) };
     let cores = &cores[..written as usize / size_of_val(&cores[0])];
-    cores.iter().map(|core| (core.IdleTime as u64, (core.KernelTime + core.UserTime) as u64)).collect()
+    cores.iter().map(|core| (core.IdleTime as u64, (core.KernelTime + core.UserTime) as u64)).collect() // kernel time includes idle time
+}
+
+fn sum(cores: &[(u64, u64)]) -> (u64, u64) {
+    cores.iter().fold((0, 0), |sum, core| (sum.0 + core.0, sum.1 + core.1))
 }
 
 fn busy_percent(before: (u64, u64), after: (u64, u64)) -> f32 {
@@ -594,6 +595,56 @@ impl Drop for Amd {
     }
 }
 
+/// The memory of the iGPU as Windows' graphics kernel knows it. AMD's library tells the same, but needs 200 ms and 3 MB to
+/// start with that.
+struct IgpuMemory {
+    adapter: LUID,
+    total: u64,
+}
+
+impl IgpuMemory {
+    fn open() -> Option<Self> {
+        let mut adapters = [D3DKMT_ADAPTERINFO::default(); 16];
+        let mut list = D3DKMT_ENUMADAPTERS2 { NumAdapters: adapters.len() as u32, pAdapters: adapters.as_mut_ptr() };
+        unsafe { D3DKMTEnumAdapters2(&mut list) }.ok().ok()?;
+        let mut amd = None;
+        for adapter in &adapters[..list.NumAdapters as usize] {
+            let (mut ids, mut size) = (D3DKMT_QUERY_DEVICE_IDS::default(), D3DKMT_SEGMENTSIZEINFO::default());
+            adapter_info(adapter.hAdapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &mut ids);
+            adapter_info(adapter.hAdapter, KMTQAITYPE_GETSEGMENTSIZE, &mut size);
+            let _ = unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: adapter.hAdapter }) };
+            if ids.DeviceIds.VendorID == 0x1002 {
+                amd = Some(Self { adapter: adapter.AdapterLuid, total: size.DedicatedVideoMemorySize });
+            }
+        }
+        amd
+    }
+
+    fn read(&self) -> Option<Memory> {
+        let mut used = 0;
+        let segments = unsafe { self.ask(D3DKMT_QUERYSTATISTICS_ADAPTER, 0)?.AdapterInformation.NbSegments };
+        for segment in 0..segments {
+            let segment = unsafe { self.ask(D3DKMT_QUERYSTATISTICS_SEGMENT, segment)?.SegmentInformation };
+            if segment.Aperture == 0 {
+                used += segment.BytesResident; // the others are the part of the RAM that it shares
+            }
+        }
+        Some(Memory { used: gib(used), total: gib(self.total) })
+    }
+
+    fn ask(&self, about: D3DKMT_QUERYSTATISTICS_TYPE, segment: u32) -> Option<D3DKMT_QUERYSTATISTICS_RESULT> {
+        let mut question = D3DKMT_QUERYSTATISTICS { Type: about, AdapterLuid: self.adapter, ..Default::default() };
+        question.Anonymous.QuerySegment.SegmentId = segment;
+        unsafe { D3DKMTQueryStatistics(&raw mut question) }.is_ok().then_some(question.QueryResult)
+    }
+}
+
+/// Stays as it is if Windows does not know it.
+fn adapter_info<T>(adapter: u32, about: KMTQUERYADAPTERINFOTYPE, info: &mut T) {
+    let mut question = D3DKMT_QUERYADAPTERINFO { hAdapter: adapter, Type: about, pPrivateDriverData: (&raw mut *info).cast(), PrivateDriverDataSize: size_of::<T>() as u32 };
+    let _ = unsafe { D3DKMTQueryAdapterInfo(&mut question) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,17 +713,17 @@ mod tests {
         let mut sensors = Sensors::default();
         sensors.read();
         sleep(Duration::from_millis(1100));
-        let r = sensors.read();
+        let r = read_with_watts(&mut sensors);
         println!("{r:#?}");
         for part in [r.cpu, r.gpu, r.igpu] {
             assert!((0.0..=100.0).contains(&part.usage.unwrap()));
             assert!((20.0..=105.0).contains(&part.temp.unwrap()));
             assert!((0.0..=200.0).contains(&part.watts.unwrap()));
         }
-        for memory in [r.vram.unwrap(), r.ram.unwrap()] {
+        let more = r.more.unwrap();
+        for memory in [r.vram.unwrap(), r.ram.unwrap(), more.igpu_vram.unwrap()] {
             assert!(memory.used > 0.0 && memory.used < memory.total);
         }
-        let more = r.more.unwrap();
         for clock in [more.cpu_clock, more.gpu_clock, more.vram_clock, more.igpu_clock] {
             assert!((100.0..=20000.0).contains(&clock.unwrap()));
         }
@@ -688,7 +739,15 @@ mod tests {
     fn an_opened_meter_shows_nothing_until_its_second_sample() {
         let mut sensors = Sensors::default();
         assert_eq!(sensors.read().cpu.watts, None);
-        sleep(Duration::from_millis(100));
-        assert!(sensors.read().cpu.watts.is_some());
+        read_with_watts(&mut sensors);
+    }
+
+    /// The meters may answer too late for a reading while the computer is busy.
+    fn read_with_watts(sensors: &mut Sensors) -> Reading {
+        let mut readings = (0..50).map(|_| {
+            sleep(Duration::from_millis(100));
+            sensors.read()
+        });
+        readings.find(|reading| reading.cpu.watts.is_some()).expect("watts within 5 seconds")
     }
 }

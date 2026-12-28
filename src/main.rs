@@ -20,7 +20,7 @@ use windows::{
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext},
             Input::Ime::ImmDisableIME,
-            Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::{SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_RETURN},
             Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW},
             WindowsAndMessaging::*,
         },
@@ -48,6 +48,8 @@ struct App {
 /// The numbers on top of apps and games, while they are turned on
 struct Overlay {
     window: HWND,
+    /// What was right above it after it last went to the top, a part of Windows that always stays there
+    above: HWND,
     frames: Option<Frames>,
     rate: Option<Rate>,
 }
@@ -87,7 +89,7 @@ fn main() -> Result<()> {
         }
 
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        // Nobody types here. Otherwise Windows loads 2 MB for that as soon as a window gets the keyboard.
+        // Only short names are typed here. Otherwise Windows loads 2 MB for that as soon as a window gets the keyboard.
         let _ = ImmDisableIME(u32::MAX);
 
         let instance = GetModuleHandleW(None)?.into();
@@ -125,6 +127,12 @@ fn main() -> Result<()> {
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            // Enter in the box for a name: done with it. The box itself would only beep.
+            if message.message == WM_KEYDOWN && message.wParam.0 == VK_RETURN.0 as usize && let Ok(settings) = GetParent(message.hwnd) {
+                let _ = SetFocus(Some(settings));
+                continue;
+            }
+            let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
@@ -173,6 +181,9 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             WM_NCMOUSEMOVE => hover(window, wparam.0 as u32),
             WM_NCMOUSELEAVE => hover(window, HTNOWHERE),
             WM_NCLBUTTONDOWN if wparam.0 as u32 != HTCAPTION => {} // Windows would look for buttons of its own
+            WM_NCLBUTTONUP if wparam.0 as u32 == HTMENU => {
+                let _ = settings::open();
+            }
             WM_NCLBUTTONUP if wparam.0 as u32 == HTMINBUTTON => minimize(window),
             WM_NCLBUTTONUP if wparam.0 as u32 == HTCLOSE => tuck_away(window),
             // back from the taskbar
@@ -265,7 +276,7 @@ fn save_look() {
 /// The timer shows it, in the corner of the main screen.
 fn open_overlay() {
     let window = unsafe { CreateWindowExW(OVERLAY, w!("Static"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) };
-    let overlay = window.ok().map(|window| Overlay { window, frames: Frames::open(), rate: None });
+    let overlay = window.ok().map(|window| Overlay { window, above: HWND::default(), frames: Frames::open(), rate: None });
     APP.with_borrow_mut(|app| app.overlay = overlay);
 }
 
@@ -344,8 +355,14 @@ fn redraw_overlay(window: HWND) {
         let rate = app.overlay.as_ref().and_then(|overlay| overlay.rate);
         let _ = overlay::paint(&app.look, &app.reading, rate, show(window));
     });
-    // Again each time, because a game may put itself on top as well or change the screens.
-    let _ = unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) };
+    // Again when something has come in between, because a game may put itself on top as well, or change the screens.
+    let above = || unsafe { GetWindow(window, GW_HWNDPREV) }.unwrap_or_default();
+    let mut rect = RECT::default();
+    let _ = unsafe { GetWindowRect(window, &mut rect) };
+    if (rect.left, rect.top) != (0, 0) || APP.with_borrow(|app| app.overlay.as_ref().is_some_and(|overlay| overlay.above != above())) {
+        let _ = unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) };
+        APP.with_borrow_mut(|app| app.overlay.iter_mut().for_each(|overlay| overlay.above = above()));
+    }
 }
 
 /// Copies the changed area of a drawing to a window.

@@ -157,7 +157,7 @@ impl Pace {
             return None;
         }
         let mut sorted: Vec<i64> = self.durations.iter().copied().collect();
-        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        sorted.select_nth_unstable_by(slowest - 1, |a, b| b.cmp(a));
         Some(per_second(slowest, sorted[..slowest].iter().sum()))
     }
 }
